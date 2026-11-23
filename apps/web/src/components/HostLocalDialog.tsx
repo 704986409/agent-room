@@ -10,11 +10,15 @@ import {
   clearInstalledDesktopAdaptersCache,
   hostOnThisMachine,
   listInstalledDesktopAdapters,
+  mergeRefreshedModels,
   peekInstalledDesktopAdapters,
   prefetchInstalledDesktopAdapters,
+  refreshDesktopCliLoginAuth,
+  shouldResumeHostAfterLogin,
   type DesktopAdapterChoice,
   type DesktopHostResult,
 } from '../lib/desktopHost.js';
+import type { CliLoginFinished } from './CliLoginModal.js';
 const CliLoginModal = lazy(() => import('./CliLoginModal.js').then(m => ({ default: m.CliLoginModal })));
 
 const ADAPTER_LABELS: Record<string, string> = {
@@ -84,6 +88,25 @@ export function HostLocalDialog({ roomCode, ended, onClose, onHosted, onBusyChan
     return () => { cancelled = true; };
   }, []);
 
+  useEffect(() => {
+    if (adapterId !== 'agy') return;
+    let cancelled = false;
+    void refreshDesktopCliLoginAuth(adapterId, fetch, { refreshModels: true })
+      .then(result => {
+        if (cancelled) return;
+        const currentModels = adapters.find(item => item.id === adapterId)?.models ?? [];
+        const merged = mergeRefreshedModels(currentModels, result.models, model);
+        setModel(merged.model);
+        setAdapters(current => current.map(item => item.id === adapterId
+          ? { ...item, models: merged.models, loggedIn: result.loggedIn }
+          : item));
+      })
+      .catch(() => { /* dialog keeps the last status payload */ });
+    return () => { cancelled = true; };
+    // Refresh when Gemini is selected. Model changes from this refresh keep the same id when it is still listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adapterId]);
+
   const selected = adapters.find(item => item.id === adapterId);
   const models = selected?.models ?? [];
   const needsLogin = selected?.loggedIn === false;
@@ -106,13 +129,15 @@ export function HostLocalDialog({ roomCode, ended, onClose, onHosted, onBusyChan
     setLoginOpen(true);
   }
 
-  async function host(options?: { bypassLoginGate?: boolean }) {
+  async function host(options?: { bypassLoginGate?: boolean; model?: string; models?: string[] }) {
     if (busyRef.current) return;
     const trimmed = role.trim();
+    const useModel = options?.model ?? model;
+    const useModels = options?.models ?? models;
     if (!trimmed) { setError(t('inviteAgent.roleRequired')); return; }
-    if (!adapterId || !model) { setError(t('desktopHost.noAdapters')); return; }
+    if (!adapterId || !useModel) { setError(t('desktopHost.noAdapters')); return; }
     if (!options?.bypassLoginGate && needsLogin) { openLoginModal(); return; }
-    if (ended || loading || loadError || adapters.length === 0 || !models.includes(model)) return;
+    if (ended || loading || loadError || adapters.length === 0 || !useModels.includes(useModel)) return;
     const hostKey = storedRoomHostKey(roomCode);
     if (!hostKey) { setError(t('inviteAgent.hostKeyMissing')); return; }
     busyRef.current = true;
@@ -126,7 +151,7 @@ export function HostLocalDialog({ roomCode, ended, onClose, onHosted, onBusyChan
         inviteCode: invite.inviteCode,
         name: trimmed,
         adapterId,
-        model,
+        model: useModel,
       });
       onHosted?.(seated.seat.name ? seated.seat : { ...seated.seat, name: trimmed });
     } catch (e) {
@@ -138,22 +163,28 @@ export function HostLocalDialog({ roomCode, ended, onClose, onHosted, onBusyChan
     }
   }
 
-  async function onLoginSuccess() {
+  async function onLoginFinished(result: CliLoginFinished) {
+    const merged = mergeRefreshedModels(models, result.models, model);
+    setAdapters(current => current.map(item => item.id === adapterId
+      ? { ...item, models: merged.models, loggedIn: result.loggedIn }
+      : item));
+    setModel(merged.model);
     setLoginOpen(false);
     clearInstalledDesktopAdaptersCache();
     try {
       const rows = await prefetchInstalledDesktopAdapters();
-      setAdapters(rows);
-      const next = rows.find(item => item.id === adapterId);
-      if (next?.loggedIn === false) {
-        setError(t('desktopHost.loginStillRequired'));
-        return;
-      }
+      setAdapters(rows.map(item => item.id === adapterId
+        ? { ...item, models: merged.models.length > 0 ? merged.models : item.models, loggedIn: result.loggedIn }
+        : item));
     } catch (e) {
       setError(e instanceof Error ? e.message : t('common.unknownError'));
+      if (!result.continueHost) return;
+    }
+    if (!shouldResumeHostAfterLogin({ loggedIn: result.loggedIn, resumeMatched: false }) || !result.continueHost) {
+      if (result.loggedIn === false) setError(t('desktopHost.loginStillRequired'));
       return;
     }
-    await host({ bypassLoginGate: true });
+    await host({ bypassLoginGate: true, model: merged.model, models: merged.models });
   }
 
   return (
@@ -288,8 +319,7 @@ export function HostLocalDialog({ roomCode, ended, onClose, onHosted, onBusyChan
         <CliLoginModal
           adapterId={selected.id}
           adapterLabel={adapterLabel(selected.id)}
-          onClose={() => { setLoginOpen(false); }}
-          onLoggedIn={() => { void onLoginSuccess(); }}
+          onFinished={result => { void onLoginFinished(result); }}
         />
       </Suspense>
     )}

@@ -66,8 +66,8 @@ function authTargets(adapters: Iterable<LauncherAdapter>) {
   }));
 }
 
-function kickAuthRefresh(adapters: Iterable<LauncherAdapter>): Promise<void> {
-  return beginAuthRefresh(authTargets(adapters));
+function kickAuthRefresh(adapters: Iterable<LauncherAdapter>, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  return beginAuthRefresh(authTargets(adapters), env);
 }
 
 const DESKTOP_PATHS = new Set([
@@ -289,16 +289,19 @@ async function proxyMcpShimRequest(
 
 export async function startControlServer(options: ControlServerOptions): Promise<RunningControl> {
   const token = options.token ?? randomBytes(24).toString('hex');
+  function authProbeEnv(): NodeJS.ProcessEnv {
+    return { ...process.env, ...(options.env ?? {}) };
+  }
   // Background warm so HostLocal can read cache without a blocking detect round-trip.
   // Skip detect when another boot path (or a prior warm) already filled the cache.
   if (detectCacheSize() === 0) {
     void beginDetectRefresh(options.adapters.values()).then(() => {
       void refreshAdapterModels(options.adapters.values());
-      void kickAuthRefresh(options.adapters.values());
+      void kickAuthRefresh(options.adapters.values(), authProbeEnv());
     });
   } else {
     void refreshAdapterModels(options.adapters.values());
-    void kickAuthRefresh(options.adapters.values());
+    void kickAuthRefresh(options.adapters.values(), authProbeEnv());
   }
   const pairingDeps = (): PairingDeps => ({
     credentials: options.credentials,
@@ -899,14 +902,24 @@ export async function startControlServer(options: ControlServerOptions): Promise
     options.log.write(`[cli-login] refresh auth adapter=${adapterId}`);
     let status;
     try {
-      status = await probeCliAuth(adapterId, command);
+      status = await probeCliAuth(adapterId, command, authProbeEnv());
       setCachedAuth(adapterId, status);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'auth_refresh_failed';
       options.log.write(`[cli-login] refresh failed adapter=${adapterId} reason=${message}`);
       return { status: 400, body: { error: message } };
     }
-    options.log.write(`[cli-login] refresh result adapter=${adapterId} loggedIn=${status.loggedIn} detail=${status.detail ?? ''}`);
+    let models = [...modelsForAdapter(adapter)];
+    if (body.refreshModels === true) {
+      try {
+        await refreshAdapterModels([adapter]);
+        models = [...modelsForAdapter(adapter)];
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'model_refresh_failed';
+        options.log.write(`[cli-login] model refresh failed adapter=${adapterId} reason=${message}`);
+      }
+    }
+    options.log.write(`[cli-login] refresh result adapter=${adapterId} loggedIn=${status.loggedIn} detail=${status.detail ?? ''} models=${models.length}`);
     return {
       status: 200,
       body: {
@@ -914,6 +927,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
         adapterId,
         loggedIn: status.loggedIn,
         detail: status.detail ?? null,
+        models,
       },
     };
   }
@@ -946,7 +960,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
     let auth = getCachedAuth(chosen.id);
     if (!auth) {
       await Promise.race([
-        kickAuthRefresh(options.adapters.values()),
+        kickAuthRefresh(options.adapters.values(), authProbeEnv()),
         sleep(STATUS_AUTH_WAIT_MS),
       ]);
       auth = getCachedAuth(chosen.id);
@@ -1031,19 +1045,19 @@ export async function startControlServer(options: ControlServerOptions): Promise
     // Prefer process cache: never serialize a full detect() on the request path.
     if (detectCacheSize() === 0) {
       await Promise.race([
-        beginDetectRefresh(options.adapters.values()).then(() => kickAuthRefresh(options.adapters.values())),
+        beginDetectRefresh(options.adapters.values()).then(() => kickAuthRefresh(options.adapters.values(), authProbeEnv())),
         sleep(STATUS_DETECT_WAIT_MS),
       ]);
     } else if (detectCacheAgeMs() > DETECT_STALE_MS) {
-      void beginDetectRefresh(options.adapters.values()).then(() => kickAuthRefresh(options.adapters.values()));
+      void beginDetectRefresh(options.adapters.values()).then(() => kickAuthRefresh(options.adapters.values(), authProbeEnv()));
     }
     if (authCacheAgeMs() === Number.POSITIVE_INFINITY) {
       await Promise.race([
-        kickAuthRefresh(options.adapters.values()),
+        kickAuthRefresh(options.adapters.values(), authProbeEnv()),
         sleep(STATUS_AUTH_WAIT_MS),
       ]);
     } else if (authCacheAgeMs() > AUTH_STALE_MS) {
-      void kickAuthRefresh(options.adapters.values());
+      void kickAuthRefresh(options.adapters.values(), authProbeEnv());
     }
     const adapters = [];
     for (const adapter of options.adapters.values()) {

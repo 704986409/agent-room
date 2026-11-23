@@ -6,25 +6,33 @@ import '@xterm/xterm/css/xterm.css';
 import { useLocale } from '../i18n/LocaleProvider.js';
 import {
   refreshDesktopCliLoginAuth,
+  shouldSettleLogin,
   startDesktopCliLogin,
+  type LoginSettleReason,
 } from '../lib/desktopHost.js';
 import { desktopTerminalWsUrl, stopDesktopTerminal } from '../lib/desktopTerminal.js';
 import { shouldDropPtyStdin } from './DesktopSeatTerminal.js';
 
+export interface CliLoginFinished {
+  loggedIn: boolean | null;
+  models: string[];
+  continueHost: boolean;
+}
+
 /**
- * MCP-approval-style modal: embedded virtual terminal for CLI login.
- * On loggedIn === true, calls onLoggedIn so HostLocal can continue hosting.
+ * Embedded terminal for CLI login.
+ * A positive credential probe, the CLI process exiting (Esc to dismiss), or
+ * closing this window all re-check auth and refresh models. Hosting continues
+ * unless the probe is explicitly logged out.
  */
 export function CliLoginModal({
   adapterId,
   adapterLabel,
-  onClose,
-  onLoggedIn,
+  onFinished,
 }: {
   adapterId: string;
   adapterLabel: string;
-  onClose: () => void;
-  onLoggedIn: () => void;
+  onFinished: (result: CliLoginFinished) => void;
 }) {
   const { t } = useLocale();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -33,8 +41,10 @@ export function CliLoginModal({
   const socketRef = useRef<WebSocket | null>(null);
   const seatIdRef = useRef<string | null>(null);
   const finishedRef = useRef(false);
-  const onLoggedInRef = useRef(onLoggedIn);
-  onLoggedInRef.current = onLoggedIn;
+  const settlingRef = useRef(false);
+  const onFinishedRef = useRef(onFinished);
+  onFinishedRef.current = onFinished;
+  const settleRef = useRef<(reason: LoginSettleReason) => void>(() => {});
   const tStable = useRef(t);
   tStable.current = t;
   const [seatId, setSeatId] = useState<string | null>(null);
@@ -96,6 +106,7 @@ export function CliLoginModal({
         ws.onclose = () => {
           if (!cancelled && !finishedRef.current) {
             setStatus(tStable.current('desktopHost.loginModalWaiting'));
+            void settle('pty-exit');
           }
         };
         term.onData(data => {
@@ -111,23 +122,49 @@ export function CliLoginModal({
       }
     })();
 
-    const poll = window.setInterval(() => {
+    async function settle(reason: LoginSettleReason) {
       if (cancelled || finishedRef.current) return;
-      void refreshDesktopCliLoginAuth(adapterId)
-        .then(result => {
-          if (cancelled || finishedRef.current) return;
-          if (result.loggedIn === true) {
-            finishedRef.current = true;
-            setStatus(tStable.current('desktopHost.loginModalSuccess'));
-            window.clearInterval(poll);
-            void (async () => {
-              const id = seatIdRef.current;
-              if (id) await stopDesktopTerminal(id).catch(() => { /* ignore */ });
-              onLoggedInRef.current();
-            })();
-          }
-        })
-        .catch(() => { /* keep polling */ });
+      if (reason === 'poll') {
+        if (settlingRef.current) return;
+        try {
+          const peek = await refreshDesktopCliLoginAuth(adapterId);
+          if (cancelled || finishedRef.current || settlingRef.current) return;
+          if (shouldSettleLogin({ reason, loggedIn: peek.loggedIn, alreadyFinished: false }) === 'ignore') return;
+        } catch {
+          return;
+        }
+      }
+      if (cancelled || finishedRef.current || settlingRef.current) return;
+      settlingRef.current = true;
+      try {
+        const full = await refreshDesktopCliLoginAuth(adapterId, fetch, { refreshModels: true });
+        if (cancelled || finishedRef.current) return;
+        const decision = shouldSettleLogin({ reason, loggedIn: full.loggedIn, alreadyFinished: false });
+        if (decision === 'ignore') {
+          settlingRef.current = false;
+          return;
+        }
+        finishedRef.current = true;
+        window.clearInterval(poll);
+        setStatus(decision === 'host'
+          ? tStable.current('desktopHost.loginModalSuccess')
+          : tStable.current('desktopHost.loginStillRequired'));
+        const id = seatIdRef.current;
+        if (id) await stopDesktopTerminal(id).catch(() => { /* ignore */ });
+        onFinishedRef.current({
+          loggedIn: full.loggedIn,
+          models: full.models,
+          continueHost: decision === 'host',
+        });
+      } catch (e) {
+        settlingRef.current = false;
+        if (!cancelled) setError(e instanceof Error ? e.message : tStable.current('common.unknownError'));
+      }
+    }
+
+    settleRef.current = reason => { void settle(reason); };
+    const poll = window.setInterval(() => {
+      void settle('poll');
     }, 2500);
 
     return () => {
@@ -174,7 +211,7 @@ export function CliLoginModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => { settleRef.current('close'); }}
             className="rounded-md px-2 py-1 text-lg leading-none text-ink-muted hover:bg-surface-softer"
             aria-label={t('desktopHost.loginModalCloseAria')}
           >
@@ -196,7 +233,7 @@ export function CliLoginModal({
         <footer className="flex justify-end gap-2 border-t border-border-faint px-4 py-3">
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => { settleRef.current('close'); }}
             className="min-h-9 rounded-lg border border-border bg-white px-4 text-xs font-semibold text-ink transition hover:bg-surface-softer"
           >
             {t('desktopHost.loginModalCancel')}

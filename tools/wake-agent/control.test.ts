@@ -20,7 +20,8 @@ import {
   windowsHookInvocation,
 } from './src/mcpconfig.js';
 import { SecretRegistry } from './src/redact.js';
-import { clearAuthCache, setCachedAuth } from './src/cliAuth.js';
+import { clearAuthCache, getCachedAuth, setCachedAuth } from './src/cliAuth.js';
+import { clearLiveModels } from './src/modelsList.js';
 import { clearDetectCache } from './src/detectCache.js';
 
 function tomlAssigned(toml: string, key: string): string {
@@ -399,6 +400,74 @@ describe('local control server', () => {
       expect(started).toBe(0);
     } finally {
       await control.close();
+    }
+  });
+
+  it('hosts agy when the credential file is absent and resume has no match', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-control-agy-auth-'));
+    const secrets = new SecretRegistry();
+    clearAuthCache();
+    clearLiveModels();
+    const adapters = adapterMap(async () => ({ installed: true, path: '/usr/bin/agy' }), ['agy']);
+    const daemon = new WakeDaemon({
+      api: {
+        async register() { return { roomInstanceId: 'ri', seatId: 'st', scanFrom: 0 }; },
+        async poll() { return { seats: [] }; },
+        async claim() { return { wakeRunId: 'wr', claims: [] }; },
+        async renew() { return {}; },
+        async progress() { return {}; },
+      },
+      adapters,
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      server: pairedServerUrl({}),
+    });
+    let started = 0;
+    daemon.startAgent = async () => {
+      started += 1;
+      return { seatId: 'st_agy', name: '测试工程师', code: 'NJZ-EUM-9ZU' } as never;
+    };
+    const roomOrigin = new URL(pairedServerUrl({})).origin;
+    const control = await startControlServer({
+      daemon,
+      credentials: new MemoryCredentialStore(),
+      statePath: join(directory, 'daemon.json'),
+      stateDir: directory,
+      adapters,
+      secrets,
+      log: new DaemonLog(secrets),
+      home: directory,
+      env: { HOME: directory, USERPROFILE: directory },
+      run: async () => { throw new Error('unexpected command'); },
+      getToken: async () => '',
+      setToken: () => undefined,
+    });
+    try {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && getCachedAuth('agy')?.detail !== 'agy credential file absent') {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(getCachedAuth('agy')).toMatchObject({ loggedIn: null, detail: 'agy credential file absent' });
+      const hosted = await fetch(`http://127.0.0.1:${control.port}/api/desktop/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: roomOrigin, 'x-agent-room-desktop': '1' },
+        body: JSON.stringify({
+          code: 'NJZ-EUM-9ZU',
+          inviteCode: 'AI-1',
+          name: '测试工程师',
+          adapterId: 'agy',
+          model: 'gemini-3.8-flash-high',
+        }),
+      });
+      expect(hosted.status).toBe(200);
+      const body = await hosted.json() as { ok?: boolean; error?: string };
+      expect(body.ok).toBe(true);
+      expect(body.error).toBeUndefined();
+      expect(started).toBe(1);
+    } finally {
+      await control.close();
+      clearLiveModels();
     }
   });
 
@@ -1046,5 +1115,48 @@ describe('cli install gate', () => {
       platform: 'linux',
     });
     expect(found).toEqual({ command: npm, prefix: [] });
+  });
+});
+
+describe('agy login refresh', () => {
+  it('refreshes the model list without treating a missing credential file as logged out', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'wake-agy-refresh-'));
+    const script = join(home, 'agy');
+    const flash = 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)';
+    const pro = 'gemini-3.1-pro-high\tGemini 3.1 Pro (High)';
+    await writeFile(script, `#!/bin/sh\nprintf '%s\\n' '${flash}' '${pro}'\n`);
+    await chmod(script, 0o755);
+    clearAuthCache();
+    clearDetectCache();
+    clearLiveModels();
+    const { control } = await bootControl({
+      home,
+      env: { HOME: home, USERPROFILE: home },
+      adapters: adapterMap(async () => ({ installed: true, path: script }), ['agy']),
+      run: async () => { throw new Error('unexpected command'); },
+    });
+    try {
+      const response = await post(control, '/api/desktop/cli-login/refresh', {
+        adapterId: 'agy',
+        refreshModels: true,
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as {
+        ok?: boolean;
+        loggedIn?: boolean | null;
+        detail?: string;
+        models?: string[];
+      };
+      expect(body.ok).toBe(true);
+      expect(body.loggedIn).toBeNull();
+      expect(body.detail).toBe('agy credential file absent');
+      expect(body.detail).not.toMatch(/access_token|refresh_token|\{/);
+      expect(body.models).toEqual(['gemini-3.8-flash-high', 'gemini-3.1-pro-high']);
+    } finally {
+      await control.close();
+      clearLiveModels();
+      clearDetectCache();
+      clearAuthCache();
+    }
   });
 });

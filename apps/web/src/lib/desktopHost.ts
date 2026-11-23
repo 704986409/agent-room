@@ -303,12 +303,46 @@ export interface DesktopCliLoginRefreshResult {
   adapterId: string;
   loggedIn: boolean | null;
   detail?: string | null;
+  models: string[];
+}
+
+export type LoginSettleReason = 'poll' | 'pty-exit' | 'close';
+
+/**
+ * Poll only finishes on a positive credential result.
+ * Closing the login window or the CLI exiting (Esc to dismiss) refreshes and
+ * continues hosting unless the probe is explicitly logged out.
+ * Missing credentials and a resume search with no session are not logout.
+ */
+export function shouldSettleLogin(input: {
+  reason: LoginSettleReason;
+  loggedIn: boolean | null;
+  alreadyFinished: boolean;
+}): 'host' | 'stay-logged-out' | 'ignore' {
+  if (input.alreadyFinished) return 'ignore';
+  if (input.reason === 'poll' && input.loggedIn !== true) return 'ignore';
+  if (input.loggedIn === false) return 'stay-logged-out';
+  return 'host';
+}
+
+/** Resume miss does not cancel hosting. Only an explicit logged-out probe does. */
+export function shouldResumeHostAfterLogin(input: { loggedIn: boolean | null; resumeMatched?: boolean }): boolean {
+  if (input.loggedIn === false) return false;
+  return input.resumeMatched === false || input.resumeMatched === true || input.resumeMatched === undefined;
+}
+
+/** Keep the current model when it is still offered; otherwise take the first refreshed id. */
+export function mergeRefreshedModels(current: readonly string[], refreshed: readonly string[], selected: string): { models: string[]; model: string } {
+  const models = refreshed.length > 0 ? [...refreshed] : [...current];
+  const model = models.includes(selected) ? selected : (models[0] ?? '');
+  return { models, model };
 }
 
 /** Force-reprobe CLI auth after the user finishes login in the embedded terminal. */
 export async function refreshDesktopCliLoginAuth(
   adapterId: string,
   fetchImpl: typeof fetch = fetch,
+  options?: { refreshModels?: boolean },
 ): Promise<DesktopCliLoginRefreshResult> {
   const id = adapterId.trim();
   if (!id) throw new Error('adapter_id');
@@ -320,22 +354,26 @@ export async function refreshDesktopCliLoginAuth(
         'content-type': 'application/json',
         'x-agent-room-desktop': '1',
       },
-      body: JSON.stringify({ adapterId: id }),
+      body: JSON.stringify({ adapterId: id, refreshModels: options?.refreshModels === true }),
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : 'network';
     throw new Error(`本机后台没有响应（${detail}）。请确认桌面端已打开。`);
   }
   const body = await response.json().catch(() => ({})) as {
-    ok?: boolean; error?: string; adapterId?: string; loggedIn?: boolean | null; detail?: string | null;
+    ok?: boolean; error?: string; adapterId?: string; loggedIn?: boolean | null; detail?: string | null; models?: unknown;
   };
   if (!response.ok || !body.ok) {
     throw new Error(body.error || `无法刷新登录状态（HTTP ${response.status}）`);
   }
+  const models = Array.isArray(body.models)
+    ? body.models.filter((model): model is string => typeof model === 'string' && model.trim().length > 0)
+    : [];
   return {
     ok: true,
     adapterId: body.adapterId || id,
     loggedIn: body.loggedIn === true ? true : body.loggedIn === false ? false : null,
     detail: body.detail ?? null,
+    models,
   };
 }
