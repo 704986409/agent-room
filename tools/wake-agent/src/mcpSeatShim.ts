@@ -10,7 +10,20 @@
  */
 import { createInterface } from 'node:readline';
 
+import { DEFAULT_PAIRED_SERVER } from './mcpconfig.js';
+
 const LISTEN_TIMEOUT_MS = 300_000;
+
+/**
+ * Upstream Streamable HTTP URL. Seat identity is not invented here: with no
+ * `AGENT_ROOM_SEAT_KEY`, `injectSeatKeyArgs` leaves the call unchanged and
+ * this URL is still the public MCP (one-click default when neither server
+ * env var is set).
+ */
+export function mcpShimUpstream(env: NodeJS.ProcessEnv = process.env): string {
+  const server = (env.AGENT_ROOM_SERVER || env.AGENT_ROOM_BASE_URL || DEFAULT_PAIRED_SERVER).trim() || DEFAULT_PAIRED_SERVER;
+  return mcpHttpUrl(server);
+}
 
 export function mcpHttpUrl(server: string): string {
   const base = server.trim().replace(/\/+$/, '');
@@ -200,13 +213,7 @@ export function rewriteMcpPostBodyForSeatKey(
  * Notifications (no id) are forwarded without waiting for a reply body shape.
  */
 export async function runMcpSeatShim(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const server = (env.AGENT_ROOM_SERVER || env.AGENT_ROOM_BASE_URL || '').trim();
-  if (!server) {
-    process.stderr.write('mcp-shim: AGENT_ROOM_SERVER / AGENT_ROOM_BASE_URL required\n');
-    process.exitCode = 1;
-    return;
-  }
-  const url = mcpHttpUrl(server);
+  const url = mcpShimUpstream(env);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
   for await (const line of rl) {

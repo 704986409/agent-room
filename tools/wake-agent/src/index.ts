@@ -35,8 +35,10 @@ The control server binds 127.0.0.1 and is not reachable from other machines.
         Token: $AGENT_ROOM_DEVICE_TOKEN, otherwise the credential store.
         Prints: control: http://127.0.0.1:<port>/?t=<token>
   mcp-shim
-        Stdio MCP proxy for managed Codex: fills AGENT_ROOM_SEAT_KEY into
-        room_listen.managed / room_sleep when the model sends managed:{}.
+        Stdio MCP proxy. Inherits AGENT_ROOM_SEAT_KEY from the parent process
+        (not \${VAR} expansion in mcp config) and fills room_listen / room_sleep.
+        With no seat key, forwards to AGENT_ROOM_SERVER or AGENT_ROOM_BASE_URL,
+        otherwise https://ai-room.pupgo.top/mcp.
 
 Secrets (device token, seatKey, password) stay out of the state file and out of logs.
 `;

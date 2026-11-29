@@ -4,6 +4,7 @@ import {
   isPlaceholderSeatKey,
   managedMissingSeatKey,
   mcpHttpUrl,
+  mcpShimUpstream,
   seatKeyFromAuthHeader,
   rewriteMcpPostBodyForSeatKey,
 } from './src/mcpSeatShim.ts';
@@ -88,12 +89,26 @@ describe('mcpSeatShim injectSeatKeyArgs', () => {
     });
   });
 
+  it('does not invent a managed seatKey when the process has none', () => {
+    expect(injectSeatKeyArgs('room_listen', { managed: {} }, { AGENT_ROOM_MANAGED: '1' })).toEqual({ managed: {} });
+    expect(injectSeatKeyArgs('room_sleep', { cursor: 1 }, {})).toEqual({ cursor: 1 });
+  });
+
   it('leaves unrelated tools alone', () => {
     expect(injectSeatKeyArgs('room_join', { code: 'X' }, env)).toEqual({ code: 'X' });
   });
 
   it('mcpHttpUrl strips trailing slash', () => {
     expect(mcpHttpUrl('https://ai-room.pupgo.top/')).toBe('https://ai-room.pupgo.top/mcp');
+  });
+
+  it('forwards unmanaged shims to the public MCP when no server env is set', () => {
+    expect(mcpShimUpstream({})).toBe('https://ai-room.pupgo.top/mcp');
+    expect(mcpShimUpstream({ AGENT_ROOM_BASE_URL: 'https://rooms.example' })).toBe('https://rooms.example/mcp');
+    expect(mcpShimUpstream({
+      AGENT_ROOM_SERVER: 'https://managed.example',
+      AGENT_ROOM_BASE_URL: 'https://rooms.example',
+    })).toBe('https://managed.example/mcp');
   });
 
   it('managedMissingSeatKey detects {} and blanks', () => {

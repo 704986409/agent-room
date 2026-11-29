@@ -1,14 +1,17 @@
 import { spawnSync } from 'node:child_process';
 import { mkdir, open, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ensureAgyMcpAllow, ensureAgyStdioMcp, ensureAgyTrustedWorkspace, preservedAgyBaseUrl } from './agyTrust.js';
 import type { LauncherAdapter } from './adapter.js';
 import type { CredentialStore } from './credstore.js';
 import { nextWait } from './interval.js';
 import { joinRoomOverMcp, leaveRoomOverMcp, type RoomJoin, type RoomLeave } from './mcpJoin.js';
 import { firstRunPrompt, reuseWakePrompt, wakePrompt } from './prompt.js';
 import type { SecretRegistry } from './redact.js';
-import { deleteSeatStateFiles, resolveMcpShimUrl, writeSeatFiles } from './seatFiles.js';
+import { DEFAULT_MCP_ALIAS, deleteSeatStateFiles, isDaemonShimEntry, resolveMcpShimUrl, writeSeatFiles } from './seatFiles.js';
 import { reconcileAfterRestart, type DaemonState, type ProcessInspection, type SeatRecord } from './state.js';
+
+export { isDaemonShimEntry };
 
 /**
  * Seat logs live next to daemon.log. When the state dir is already `<install>/logs`
@@ -61,16 +64,6 @@ export interface HeartbeatProbe {
   blocks(seat: SeatRecord): boolean;
 }
 
-
-/** True when path is this wake-agent entry (packaged .mjs or src/index). */
-export function isDaemonShimEntry(path: string): boolean {
-  const normalized = path.replace(/\\/g, '/').toLowerCase();
-  if (!normalized) return false;
-  if (normalized.endsWith('agent-room-daemon.mjs')) return true;
-  if (normalized.includes('/tools/wake-agent/') && /(^|\/)index\.(ts|js|mjs)$/.test(normalized)) return true;
-  if (normalized.endsWith('/wake-agent/src/index.ts')) return true;
-  return false;
-}
 
 /** One daemon process, one lock file per seat. A second acquire fails until release. */
 export class FileRunLock implements RunLock {
@@ -658,6 +651,11 @@ export class WakeDaemon {
       const roomsDir = this.roomsDir();
       if (roomsDir) {
         try {
+          const agyEnv = { ...process.env, ...(this.options.env ?? {}) };
+          let agyBaseUrl: string | undefined;
+          if (input.adapterId === 'agy') {
+            try { agyBaseUrl = await preservedAgyBaseUrl(agyEnv); } catch { /* default inside the writer */ }
+          }
           const written = await writeSeatFiles({
             roomsDir,
             code: input.code,
@@ -666,6 +664,7 @@ export class WakeDaemon {
             adapterId: input.adapterId,
             seatKey: joined.seatKey,
             mcpShimUrl: resolveMcpShimUrl(process.env),
+            agyBaseUrl,
           });
           rulesPath = written.rulesPath;
           seatDir = written.seatDir;
@@ -677,6 +676,7 @@ export class WakeDaemon {
       const prompt = firstRunPrompt({
         code: input.code, name: seatName, readFrom: joined.cursor, seatKey: joined.seatKey,
         rulesPath,
+        mcpServer: input.adapterId === 'agy' ? DEFAULT_MCP_ALIAS : undefined,
       });
       this.logLine(prompt);
       // Prefer the seat folder as cwd so AGENTS.md loads from the workspace
@@ -692,6 +692,7 @@ export class WakeDaemon {
       if (input.adapterId === 'cursor-agent') {
         this.logLine(`[host] cursor preauth seatId=${registered.seatId} approveMcps=1 cwd=${launchCwd} promptDelivery=${delivery} cli=${seatDir ? `${seatDir}/.cursor/cli.json` : 'none'} allow=Mcp(agent-room:*)`);
       }
+      if (input.adapterId === 'agy') await this.ensureAgyWorkspaceTrust(launchCwd);
       const launched = await adapter.launch({
         cwd: launchCwd,
         prompt,
@@ -843,6 +844,33 @@ export class WakeDaemon {
     return true;
   }
 
+  /**
+   * Before an agy spawn: trust this cwd, allow `mcp(agent-room/*)`, and
+   * upsert the shared stdio MCP entry. Trust and allow share settings.json
+   * through one queue. Global mcp_config.json is a different file and is
+   * queued on its own. An older `mcp(agent-room-seat/*)` entry is left in
+   * place. Seat close does not delete these entries.
+   */
+  private async ensureAgyWorkspaceTrust(cwd: string): Promise<void> {
+    const env = { ...process.env, ...(this.options.env ?? {}) };
+    const log = (line: string) => this.logLine(line);
+    try {
+      await ensureAgyTrustedWorkspace({ seatDir: cwd, env, log });
+    } catch (error) {
+      this.logLine(`[agy] trust write failed reason=${messageOf(error)}`);
+    }
+    try {
+      await ensureAgyMcpAllow({ mcpAlias: DEFAULT_MCP_ALIAS, env, log });
+    } catch (error) {
+      this.logLine(`[agy] mcp allow write failed reason=${messageOf(error)}`);
+    }
+    try {
+      await ensureAgyStdioMcp({ seatDir: cwd, env, log });
+    } catch (error) {
+      this.logLine(`[agy] stdio mcp write failed reason=${messageOf(error)}`);
+    }
+  }
+
   private adapter(id: string): LauncherAdapter {
     const adapter = this.options.adapters.get(id);
     if (!adapter) throw new Error('launcher_unavailable');
@@ -885,7 +913,7 @@ export class WakeDaemon {
       AGENT_ROOM_CODE: code,
       AGENT_ROOM_NAME: name,
       AGENT_ROOM_SEAT_KEY: stored,
-      AGENT_ROOM_MCP_ALIAS: files?.mcpAlias?.trim() || 'agent-room',
+      AGENT_ROOM_MCP_ALIAS: files?.mcpAlias?.trim() || DEFAULT_MCP_ALIAS,
     };
     if (files?.adapterId?.trim()) env.AGENT_ROOM_ADAPTER = files.adapterId.trim();
     // Point managed Codex at the loopback HTTP mcp-shim so seatKey is injected
@@ -1249,11 +1277,34 @@ export class WakeDaemon {
     const prompt = wakePrompt({
       code: seat.code, name: seat.name, readFrom: claimed.readFrom, gap: claimed.gap, seatKey,
       rulesPath: seat.rulesPath,
+      mcpServer: seat.adapterId === 'agy' ? DEFAULT_MCP_ALIAS : undefined,
     });
     this.logLine(prompt);
     try {
       this.logLine(`[wake] resume start roomCode=${seat.code} seatId=${seat.seatId} adapter=${seat.adapterId} eventIds=${ok.map(c => c.eventId).join(',')}`);
       await this.options.api.progress({ claims: ok.map(claim => ({ claimId: claim.claimId!, status: 'resume_started' as const })) });
+      if (seat.adapterId === 'agy') {
+        const roomsDir = this.roomsDir();
+        if (roomsDir) {
+          try {
+            const agyEnv = { ...process.env, ...(this.options.env ?? {}) };
+            const agyBaseUrl = await preservedAgyBaseUrl(agyEnv).catch(() => undefined);
+            await writeSeatFiles({
+              roomsDir,
+              code: seat.code,
+              name: seat.name,
+              seatId: seat.seatId,
+              adapterId: 'agy',
+              seatKey: '',
+              agyBaseUrl,
+              mcpShimUrl: resolveMcpShimUrl(process.env),
+            });
+          } catch (error) {
+            this.logLine(`[agy] seat files refresh failed reason=${messageOf(error)}`);
+          }
+        }
+        await this.ensureAgyWorkspaceTrust(seat.cwd);
+      }
       const child = await this.adapter(seat.adapterId).resume({
         sessionId: seat.sessionId,
         cwd: seat.cwd,

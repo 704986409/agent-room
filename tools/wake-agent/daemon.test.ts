@@ -1,8 +1,10 @@
-import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CodexCliAdapter, createCursorAdapter, type ProcessSpawner, type SpawnedProcess } from './src/adapter.js';
+import { CodexCliAdapter, createAgyAdapter, createCursorAdapter, type ProcessSpawner, type SpawnedProcess } from './src/adapter.js';
+import { agyAntigravitySettingsPath } from './src/agyTrust.js';
 import { MemoryCredentialStore } from './src/credstore.js';
 import { cursorComposerHoldsDraft, cursorFirstSubmit, cursorFirstSubmitLanded, decideCursorFirstEnter, FileRunLock, MemoryRunLock, renderVisibleScreen, WakeDaemon, seatLogPath, type WakeApi } from './src/daemon.js';
 import { createHttpWakeApi, WakeHttpError } from './src/http.js';
@@ -1009,6 +1011,9 @@ describe('state file round trip', () => {
     expect(seat.cwd).toBe(seat.seatDir);
     const prompt = child.calls[0]!.args.at(-1)!;
     expect(prompt).toContain('执行唤醒监听，动作游标=3');
+    expect(prompt).toContain('启动后立刻调用 room_listen');
+    expect(prompt).toContain('Get-Location');
+    expect(prompt).not.toContain('按本目录 AGENTS.md');
     expect(prompt).toContain('AGENTS.md');
     expect(prompt).toContain('mcp-shim');
     expect(prompt).not.toContain('AGENT_ROOM_SEAT_KEY');
@@ -1430,5 +1435,159 @@ describe('state file round trip', () => {
     expect(seen[0]!.args).toContain('--approve-mcps');
     expect(seen[0]!.args).not.toContain('--yolo');
     expect(writes).toEqual([]);
+  });
+
+  it('writes agy trustedWorkspaces before host and resume spawn, and not for codex', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'agy-daemon-trust-'));
+    const env = { HOME: home, USERPROFILE: '' };
+    const child = spawner([THREAD]);
+    let trustedBeforeSpawn = false;
+    let allowBeforeSpawn = false;
+    let globalBeforeSpawn = false;
+    const inner = child.spawn.bind(child);
+    child.spawn = (command, args, opts) => {
+      const written = JSON.parse(readFileSync(agyAntigravitySettingsPath(home), 'utf8')) as {
+        trustedWorkspaces: string[];
+        permissions?: { allow?: string[] };
+      };
+      trustedBeforeSpawn = written.trustedWorkspaces.includes(opts.cwd);
+      allowBeforeSpawn = written.permissions?.allow?.includes('mcp(agent-room/*)') === true;
+      const globalMcp = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')) as {
+        mcpServers: Record<string, { args?: string[] }>;
+      };
+      globalBeforeSpawn = globalMcp.mcpServers['agent-room']?.args?.[1] === 'mcp-shim';
+      return inner(command, args, opts);
+    };
+    const directory = await mkdtemp(join(tmpdir(), 'wake-agy-rooms-'));
+    const roomsDir = join(directory, 'rooms');
+    const daemon = new WakeDaemon({
+      api: api(),
+      adapters: new Map([
+        ['agy', createAgyAdapter(child, { directSpawn: true, waitAgyConversation: async () => 'agy-conv' })],
+      ]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      server: 'http://127.0.0.1:9',
+      roomsDir,
+      env,
+      credentials: new MemoryCredentialStore(),
+      joinRoom: async () => ({ seatKey: 'super-secret-key', cursor: 3, name: 'Gemini' }),
+      leaveRoom: async () => undefined,
+    });
+    const seat = await daemon.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'Gemini',
+      cwd: '/work', adapterId: 'agy', model: 'gemini-3.8-flash-high',
+    });
+    expect(trustedBeforeSpawn).toBe(true);
+    expect(allowBeforeSpawn).toBe(true);
+    expect(globalBeforeSpawn).toBe(true);
+    const settings = JSON.parse(await readFile(agyAntigravitySettingsPath(home), 'utf8')) as {
+      trustedWorkspaces: string[];
+      permissions: { allow: string[] };
+    };
+    expect(settings.trustedWorkspaces).toEqual([seat.seatDir]);
+    expect(settings.trustedWorkspaces).not.toContain(roomsDir);
+    expect(settings.permissions.allow).toEqual(['mcp(agent-room/*)']);
+    expect(JSON.stringify(settings)).not.toMatch(/command\(\*\)|unsandboxed\(\*\)|"mcp\(\*\)"|always-proceed|agentMode/);
+    const launchPrompt = child.calls[0]!.args.join('\n');
+    expect(launchPrompt).toContain('启动后立刻调用监听');
+    expect(launchPrompt).toContain('mcp_agent-room_room_listen');
+    expect(launchPrompt).toContain('call_mcp_tool');
+    expect(launchPrompt).toContain('ServerName=agent-room');
+    expect(launchPrompt).toContain('stdio mcp-shim');
+    expect(launchPrompt).not.toContain('agent-room-seat');
+    expect(launchPrompt).not.toContain('不要用全局');
+    expect(launchPrompt).not.toContain('启动后立刻调用 room_listen');
+    expect(launchPrompt).not.toContain('按本目录 AGENTS.md');
+    expect(child.calls[0]!.args.join(' ')).not.toMatch(/dangerously-skip-permissions|--yolo|--force/);
+    expect(child.calls[0]!.env.AGENT_ROOM_MCP_ALIAS).toBe('agent-room');
+    const mcpPath = join(seat.seatDir!, '.agents', 'mcp_config.json');
+    const mcpRaw = await readFile(mcpPath, 'utf8');
+    const mcpServer = JSON.parse(mcpRaw).mcpServers['agent-room'] as {
+      args: string[];
+      env: { AGENT_ROOM_BASE_URL: string };
+      tools: Record<string, { eager: boolean }>;
+    };
+    expect(mcpServer.tools).toEqual({
+      room_listen: { eager: true },
+      room_sleep: { eager: true },
+      room_send: { eager: true },
+    });
+    expect(mcpServer.args[1]).toBe('mcp-shim');
+    expect(mcpServer.env.AGENT_ROOM_BASE_URL).toBe('https://ai-room.pupgo.top');
+    expect(mcpRaw).toContain('"timeoutSeconds": 600');
+    expect(mcpRaw).not.toContain('super-secret-key');
+    expect(mcpRaw).not.toContain('${AGENT_ROOM_SEAT_KEY}');
+    expect(mcpRaw).not.toContain('"serverUrl"');
+    expect(mcpRaw).not.toContain('Authorization');
+    expect(mcpRaw).not.toContain('agent-room-seat');
+    expect(mcpRaw).not.toContain('background');
+    const globalMcp = JSON.parse(await readFile(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')) as {
+      mcpServers: Record<string, { args: string[] }>;
+    };
+    expect(globalMcp.mcpServers['agent-room']!.args[1]).toBe('mcp-shim');
+    expect(JSON.stringify(globalMcp)).not.toContain('super-secret-key');
+    expect(await daemon.stopManagedSeat(seat.seatId)).toBe(true);
+    await expect(readFile(mcpPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await readFile(agyAntigravitySettingsPath(home), 'utf8')).trustedWorkspaces).toEqual([seat.seatDir]);
+
+    const codexHome = await mkdtemp(join(tmpdir(), 'codex-daemon-trust-'));
+    const codex = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['codex', new CodexCliAdapter(spawner([THREAD]), codexOpts)]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: true, cmdline: 'codex' }),
+      server: 'http://127.0.0.1:9',
+      env: { HOME: codexHome, USERPROFILE: '' },
+      joinRoom: async () => ({ seatKey: 'super-secret-key', cursor: 3, name: 'codex-a' }),
+    });
+    await codex.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'codex-a',
+      cwd: '/work', adapterId: 'codex', model: 'gpt-6-sol',
+    });
+    await expect(readFile(agyAntigravitySettingsPath(codexHome), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const resumeHome = await mkdtemp(join(tmpdir(), 'agy-resume-trust-'));
+    const resumeChild = spawner([THREAD]);
+    let resumeTrusted = false;
+    let resumeAllow = false;
+    const resumeInner = resumeChild.spawn.bind(resumeChild);
+    const cwd = join(resumeHome, 'seat');
+    await mkdir(cwd, { recursive: true });
+    const surface = api();
+    const resume = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['agy', createAgyAdapter(resumeChild, { directSpawn: true, waitAgyConversation: async () => 'agy-conv' })]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'Gemini', adapterId: 'agy', model: 'gemini-3.8-flash-high',
+        sessionId: 'agy-conv', cwd, seatDir: cwd, rulesPath: join(cwd, 'rules.md'), status: 'idle',
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      env: { HOME: resumeHome, USERPROFILE: '' },
+      server: 'http://127.0.0.1:9',
+    });
+    resumeChild.spawn = (command, args, opts) => {
+      const written = JSON.parse(readFileSync(agyAntigravitySettingsPath(resumeHome), 'utf8')) as {
+        trustedWorkspaces: string[];
+        permissions?: { allow?: string[] };
+      };
+      resumeTrusted = written.trustedWorkspaces.includes(opts.cwd);
+      resumeAllow = written.permissions?.allow?.includes('mcp(agent-room/*)') === true;
+      return resumeInner(command, args, opts);
+    };
+    await resume.tick();
+    expect(resumeChild.calls).toHaveLength(1);
+    expect(resumeChild.calls[0]!.args.join(' ')).toContain('--conversation');
+    expect(resumeChild.calls[0]!.args.join(' ')).not.toMatch(/dangerously-skip-permissions|--yolo|--force/);
+    expect(JSON.parse(await readFile(agyAntigravitySettingsPath(resumeHome), 'utf8')).trustedWorkspaces).toEqual([cwd]);
+    expect(JSON.parse(await readFile(agyAntigravitySettingsPath(resumeHome), 'utf8')).permissions.allow).toEqual(['mcp(agent-room/*)']);
+    expect(resumeChild.calls[0]!.args.join('\n')).toContain('mcp_agent-room_room_listen');
+    expect(JSON.parse(await readFile(join(cwd, '.agents', 'mcp_config.json'), 'utf8')).mcpServers['agent-room'].args[1]).toBe('mcp-shim');
+    expect(resumeChild.calls[0]!.args.join('\n')).toContain('call_mcp_tool');
+    expect(resumeTrusted).toBe(true);
+    expect(resumeAllow).toBe(true);
   });
 });

@@ -14,11 +14,17 @@ describe('firstRunPrompt', () => {
     expect(prompt).toContain('禁止 room_join');
     expect(prompt).toContain('执行唤醒监听，动作游标=3');
     expect(prompt).toContain('AGENTS.md');
+    expect(prompt).toContain('GEMINI.md');
     expect(prompt).toContain('mcp-shim');
     expect(prompt).toContain('不要编造 seatKey');
     expect(prompt).toContain('不要读 state.md');
     expect(prompt).toContain('禁止主动发「已上线」');
-    expect(prompt).toContain('立刻 room_listen');
+    expect(prompt).toContain('启动后立刻调用 room_listen');
+    expect(prompt).toContain('房间码、职位、动作游标已在本提示中给出');
+    expect(prompt).not.toContain('按本目录 AGENTS.md');
+    for (const token of ['Get-Location', 'Get-ChildItem', 'Test-Path', 'Get-Content', '(Get-Location).Path', 'dir', 'ls', 'cat']) {
+      expect(prompt).toContain(token);
+    }
     expect(prompt).toContain('追历史只用一次 timeoutMs:0');
     expect(prompt).toContain('默认 hold');
     expect(prompt).toContain('functions.exec');
@@ -68,6 +74,49 @@ describe('reuseWakePrompt', () => {
   });
 });
 
+describe('agy rulesPath prompts', () => {
+  it('tells first-run and wake to use agent-room eager tools or call_mcp_tool', () => {
+    const first = firstRunPrompt({
+      code: 'K33-2ZY-ZJD',
+      name: 'agy',
+      readFrom: 3,
+      seatKey: 'seat-key-secret',
+      rulesPath: 'D:/Agent Room/rooms/rules.md',
+      mcpServer: 'agent-room',
+    });
+    const wake = wakePrompt({
+      code: 'K33-2ZY-ZJD',
+      name: 'agy',
+      readFrom: 4,
+      seatKey: 'seat-key-secret',
+      rulesPath: '/rooms/rules.md',
+      mcpServer: 'agent-room',
+    });
+    for (const prompt of [first, wake]) {
+      expect(prompt).toContain('调用本机 agent-room（stdio mcp-shim；托管时会自动带上席位身份）');
+      expect(prompt).not.toContain('不要用全局');
+      expect(prompt).not.toContain('agent-room-seat');
+      expect(prompt).toContain('mcp_agent-room_room_listen');
+      expect(prompt).toContain('mcp_agent-room_room_sleep');
+      expect(prompt).toContain('mcp_agent-room_room_send');
+      expect(prompt).toContain('call_mcp_tool');
+      expect(prompt).toContain('ServerName=agent-room');
+      expect(prompt).toContain('ToolName=room_listen');
+      expect(prompt).toContain('不要把裸名 room_listen 当作原生工具名');
+      expect(prompt).toContain('managed 传 {}');
+      expect(prompt).not.toContain('启动后立刻调用 room_listen');
+      expect(prompt).not.toContain('立刻调用 room_listen');
+      expect(prompt).not.toContain('seat-key-secret');
+      for (const token of ['Get-Location', 'Get-ChildItem', 'Test-Path', 'Get-Content', '(Get-Location).Path', 'dir', 'ls', 'cat']) {
+        expect(prompt).toContain(token);
+      }
+    }
+    expect(first).toContain('启动后立刻调用监听');
+    expect(wake).toContain('立刻调用监听');
+    expect(wake).toContain('执行唤醒监听，动作游标=4');
+  });
+});
+
 describe('wakePrompt with paths', () => {
   it('uses cwd-relative guidance and 动作游标 without absolute path or state.md reads', () => {
     const prompt = wakePrompt({
@@ -79,7 +128,15 @@ describe('wakePrompt with paths', () => {
       gap: [1, 3],
     });
     expect(prompt).toContain('执行唤醒监听，动作游标=4');
+    expect(prompt).toContain('你是房间 ABC 的座位 codex-a');
+    expect(prompt).toContain('房间码、职位、动作游标已在本提示中给出');
+    expect(prompt).toContain('立刻调用 room_listen');
     expect(prompt).toContain('AGENTS.md');
+    expect(prompt).toContain('GEMINI.md');
+    expect(prompt).not.toContain('按本目录 AGENTS.md');
+    for (const token of ['Get-Location', 'Get-ChildItem', 'Test-Path', 'Get-Content', '(Get-Location).Path', 'dir', 'ls', 'cat']) {
+      expect(prompt).toContain(token);
+    }
     expect(prompt).toContain('mcp-shim');
     expect(prompt).toContain('不要读 state.md');
     expect(prompt).toContain('追历史只用一次 timeoutMs:0');

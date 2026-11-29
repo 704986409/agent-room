@@ -14,6 +14,28 @@
  * and codex-windows-sandbox-setup.exe can spin forever on the file-read tool.
  */
 
+/**
+ * How an agy seat must emit room_listen / room_sleep / room_send.
+ * Eager tools are `mcp_<server>_<tool>` (https://antigravity.google/docs/mcp/).
+ * Otherwise the built-in `call_mcp_tool` with ServerName / ToolName / Arguments.
+ */
+function agyCallLines(server: string, kind: 'first' | 'wake'): string[] {
+  const listen = `mcp_${server}_room_listen`;
+  const sleep = `mcp_${server}_room_sleep`;
+  const send = `mcp_${server}_room_send`;
+  const lead = kind === 'first'
+    ? `房间码、职位、动作游标已在本提示中给出。启动后立刻调用监听。`
+    : `房间码、职位、动作游标已在本提示中给出。立刻调用监听。`;
+  return [
+    `调用本机 ${server}（stdio mcp-shim；托管时会自动带上席位身份）。`,
+    `${lead}优先：若已有原生工具 ${listen}（以及 ${sleep}、${send}），直接调用，参数与 room_listen 相同：code/name 用上面的值，since=动作游标；managed 传 {} 或 seatKey 空串，由 mcp-shim 补全 seatKey。room_sleep / room_send 用同样的参数形状。不要把裸名 room_listen 当作原生工具名。`,
+    `否则：调用内置 call_mcp_tool，ServerName=${server}，ToolName=room_listen（或 room_sleep / room_send），Arguments 为上述原参数。`,
+    kind === 'wake'
+      ? 'room_sleep 的 cursor 必须是最近一次 room_listen 返回的 cursor。不要读 state.md。'
+      : '',
+  ].filter(Boolean);
+}
+
 /** Wake line. N is room_listen since only — never the room_sleep cursor. */
 export function wakeCursorLine(readFrom: number): string {
   return `执行唤醒监听，动作游标=${readFrom}（仅 room_listen 的 since，禁止当作 room_sleep 的 cursor）`;
@@ -25,16 +47,27 @@ export function firstRunPrompt(input: {
   readFrom: number;
   seatKey: string;
   gap?: readonly [number, number];
-  /** When set, short prompt: rules are in AGENTS.md; seat fields in AGENT_ROOM_*. */
+  /** When set, short prompt: identity and cursor are inline; do not require opening AGENTS.md. */
   rulesPath?: string;
+  /**
+   * Antigravity server name (`agent-room`). When set, the rulesPath prompt
+   * tells the model to call `mcp_<server>_<tool>` or `call_mcp_tool`
+   * instead of a bare `room_listen`. Codex/Cursor omit this and keep bare tool names.
+   */
+  mcpServer?: string;
   /** @deprecated Ignored — seat fields are env-only; kept for call-site compat. */
   statePath?: string;
 }): string {
   if (input.rulesPath) {
+    const call = input.mcpServer?.trim()
+      ? agyCallLines(input.mcpServer.trim(), 'first')
+      : ['房间码、职位、动作游标已在本提示中给出。启动后立刻调用 room_listen：code/name 用上面的值，since=动作游标；managed 传 {} 或 seatKey 空串即可，本机 mcp-shim 会补全 seatKey。'];
     const lines = [
       `你是房间 ${input.code} 的座位 ${input.name}。`,
       '本座位已由本机托管进房；禁止 room_join，不要索要邀请码。',
-      '按本目录 AGENTS.md 立刻 room_listen：code/name 用上面的值，since=动作游标；managed 传 {} 或 seatKey 空串即可，本机 mcp-shim 会补全 seatKey。不要用 shell/functions.exec 读环境变量，不要编造 seatKey，不要读 state.md。',
+      ...call,
+      '若 CLI 已自动加载本目录 AGENTS.md / GEMINI.md，可作为规则参考，但不必再探测或打开。',
+      '禁止启动时用 shell 或文件工具探测或打开 AGENTS.md / GEMINI.md，包括 Get-Location、Get-ChildItem、Test-Path、Get-Content、(Get-Location).Path、dir、ls、cat。不要用 shell/functions.exec 读环境变量，不要编造 seatKey，不要读 state.md。',
       '禁止主动发「已上线」/进房问候；只有被 @ 或有明确工作时才 room_send。',
       wakeCursorLine(input.readFrom),
       '追历史只用一次 timeoutMs:0，随后默认 hold；Quiet / listenStatus=sleep 时 room_sleep 的 cursor 用 room_listen 返回的 cursor，禁止用本句的动作游标。',
@@ -69,13 +102,21 @@ export function wakePrompt(input: {
   seatKey: string;
   gap?: readonly [number, number];
   rulesPath?: string;
+  /** Same as firstRunPrompt.mcpServer. Set for agy so wake text does not say to call bare room_listen. */
+  mcpServer?: string;
   /** @deprecated Ignored — seat fields are env-only. */
   statePath?: string;
 }): string {
   if (input.rulesPath) {
+    const call = input.mcpServer?.trim()
+      ? agyCallLines(input.mcpServer.trim(), 'wake')
+      : ['房间码、职位、动作游标已在本提示中给出。立刻调用 room_listen（managed 传 {} 或空 seatKey，由 mcp-shim 补全）。room_sleep 的 cursor 必须是最近一次 room_listen 返回的 cursor。不要读 state.md。'];
     const lines = [
+      `你是房间 ${input.code} 的座位 ${input.name}。`,
       wakeCursorLine(input.readFrom),
-      '按本目录 AGENTS.md 调用 room_listen / room_sleep；room_sleep 的 cursor 必须是最近一次 room_listen 返回的 cursor。managed/seatKey 可空，由 mcp-shim 补全；不要读 state.md，不要 shell 探环境。',
+      ...call,
+      '若 CLI 已自动加载本目录 AGENTS.md / GEMINI.md，可作为规则参考，但不必再探测或打开。',
+      '禁止用 shell 或文件工具探测或打开 AGENTS.md / GEMINI.md，包括 Get-Location、Get-ChildItem、Test-Path、Get-Content、(Get-Location).Path、dir、ls、cat。不要 shell 探环境，不要编造 seatKey。',
       '追历史只用一次 timeoutMs:0；随后默认 hold；Quiet / listenStatus=sleep 只 room_sleep，禁止 timeoutMs:0 连打。',
       '不要改配置或权限，不要把 seatKey 写进回复。',
     ];
