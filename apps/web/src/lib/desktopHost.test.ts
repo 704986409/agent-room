@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { clearInstalledDesktopAdaptersCache, closeManagedTerminal, DESKTOP_CONTROL_ORIGIN, hostOnThisMachine, installedAdapterChoices, isDesktopShell, listInstalledDesktopAdapters, listenDesktopEvent, mergeRefreshedModels, peekInstalledDesktopAdapters, prefetchInstalledDesktopAdapters, refreshDesktopCliLoginAuth, revealManagedTerminal, shouldResumeHostAfterLogin, shouldSettleLogin } from './desktopHost.js';
+import { AGY_LOGIN_POLL_INTERVAL_MS, agyLoginClosePlan, agyPollDelayAfterRun, agyPollTick, canStartHost, clearInstalledDesktopAdaptersCache, closeManagedTerminal, DESKTOP_CONTROL_ORIGIN, hostOnThisMachine, hostSelectableModels, installedAdapterChoices, isDesktopShell, listInstalledDesktopAdapters, listenDesktopEvent, loginPollIntervalMs, mergeRefreshedModels, needsCliLogin, peekInstalledDesktopAdapters, prefetchInstalledDesktopAdapters, refreshDesktopCliLoginAuth, revealManagedTerminal, shouldResumeHostAfterLogin, shouldSettleLogin } from './desktopHost.js';
 
 describe('isDesktopShell', () => {
   it('is false in a normal browser window', () => {
@@ -108,15 +108,43 @@ describe('installed adapters', () => {
 });
 
 describe('agy login settle', () => {
-  it('continues hosting after close or CLI exit when login is unknown, and refreshes models', () => {
-    expect(shouldSettleLogin({ reason: 'poll', loggedIn: null, alreadyFinished: false })).toBe('ignore');
-    expect(shouldSettleLogin({ reason: 'poll', loggedIn: false, alreadyFinished: false })).toBe('ignore');
-    expect(shouldSettleLogin({ reason: 'poll', loggedIn: true, alreadyFinished: false })).toBe('host');
+  it('waits 1s after each agy attempt, does not stack, and does not auto-host', () => {
+    expect(AGY_LOGIN_POLL_INTERVAL_MS).toBe(1_000);
+    expect(loginPollIntervalMs('agy')).toBe(1_000);
+    expect(agyPollDelayAfterRun()).toBe(AGY_LOGIN_POLL_INTERVAL_MS);
+    expect(loginPollIntervalMs('codex')).toBe(2_500);
+    expect(agyPollTick({ inFlight: false, stopped: false })).toBe('fetch');
+    expect(agyPollTick({ inFlight: true, stopped: false })).toBe('wait');
+    expect(agyPollTick({ inFlight: false, stopped: true })).toBe('wait');
+    expect(agyLoginClosePlan(false)).toBe('use-last');
+    expect(agyLoginClosePlan(true)).toBe('wait-current');
+    expect(shouldSettleLogin({ reason: 'poll', adapterId: 'agy', loggedIn: null, alreadyFinished: false })).toBe('ignore');
+    expect(shouldSettleLogin({ reason: 'poll', adapterId: 'agy', loggedIn: false, alreadyFinished: false })).toBe('ignore');
+    expect(shouldSettleLogin({ reason: 'poll', adapterId: 'agy', loggedIn: true, alreadyFinished: false })).toBe('ready');
+    expect(shouldSettleLogin({ reason: 'close', adapterId: 'agy', loggedIn: true, alreadyFinished: false })).toBe('ready');
+    expect(shouldSettleLogin({ reason: 'pty-exit', adapterId: 'agy', loggedIn: true, alreadyFinished: false })).toBe('ignore');
+    expect(shouldSettleLogin({ reason: 'close', adapterId: 'agy', loggedIn: false, alreadyFinished: false })).toBe('stay-logged-out');
+    expect(shouldSettleLogin({ reason: 'close', adapterId: 'agy', loggedIn: null, alreadyFinished: false })).toBe('unknown');
+    expect(shouldSettleLogin({ reason: 'pty-exit', adapterId: 'agy', loggedIn: null, alreadyFinished: false })).toBe('ignore');
+    expect(shouldSettleLogin({ reason: 'close', adapterId: 'agy', loggedIn: true, alreadyFinished: true })).toBe('ignore');
+    expect(shouldResumeHostAfterLogin({ adapterId: 'agy', loggedIn: true, resumeMatched: false })).toBe(false);
+    expect(shouldResumeHostAfterLogin({ adapterId: 'agy', loggedIn: null, resumeMatched: false })).toBe(false);
+    expect(shouldResumeHostAfterLogin({ adapterId: 'agy', loggedIn: false, resumeMatched: false })).toBe(false);
+    const fallback = ['gemini-3.8-flash-high'];
+    expect(hostSelectableModels({ adapterId: 'agy', loggedIn: null, models: fallback })).toEqual([]);
+    expect(hostSelectableModels({ adapterId: 'agy', loggedIn: false, models: fallback })).toEqual([]);
+    expect(hostSelectableModels({ adapterId: 'agy', loggedIn: true, models: ['gemini-3.1-pro-high'] })).toEqual(['gemini-3.1-pro-high']);
+    expect(needsCliLogin({ adapterId: 'agy', loggedIn: null })).toBe(true);
+    expect(needsCliLogin({ adapterId: 'agy', loggedIn: false })).toBe(true);
+    expect(needsCliLogin({ adapterId: 'agy', loggedIn: true })).toBe(false);
+    expect(canStartHost({ adapterId: 'agy', loggedIn: null, model: fallback[0]!, models: fallback })).toBe(false);
+    expect(canStartHost({ adapterId: 'agy', loggedIn: false, model: fallback[0]!, models: fallback })).toBe(false);
+    expect(canStartHost({ adapterId: 'agy', loggedIn: true, model: 'gemini-3.1-pro-high', models: ['gemini-3.1-pro-high'] })).toBe(true);
+    expect(needsCliLogin({ adapterId: 'codex', loggedIn: null })).toBe(false);
+    expect(canStartHost({ adapterId: 'codex', loggedIn: null, model: 'default', models: ['default'] })).toBe(true);
+    expect(shouldSettleLogin({ reason: 'close', adapterId: 'codex', loggedIn: null, alreadyFinished: false })).toBe('host');
     expect(shouldSettleLogin({ reason: 'pty-exit', loggedIn: null, alreadyFinished: false })).toBe('host');
-    expect(shouldSettleLogin({ reason: 'close', loggedIn: null, alreadyFinished: false })).toBe('host');
-    expect(shouldSettleLogin({ reason: 'close', loggedIn: false, alreadyFinished: false })).toBe('stay-logged-out');
-    expect(shouldSettleLogin({ reason: 'pty-exit', loggedIn: true, alreadyFinished: true })).toBe('ignore');
-    expect(shouldResumeHostAfterLogin({ loggedIn: null, resumeMatched: false })).toBe(true);
+    expect(shouldResumeHostAfterLogin({ adapterId: 'codex', loggedIn: null, resumeMatched: false })).toBe(true);
     expect(shouldResumeHostAfterLogin({ loggedIn: false, resumeMatched: false })).toBe(false);
     expect(mergeRefreshedModels(
       ['gemini-3.8-flash-high'],
@@ -141,7 +169,19 @@ describe('agy login settle', () => {
     expect(result.models).toEqual(['gemini-3.8-flash-high', 'gemini-3.1-pro-high']);
     const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({ adapterId: 'agy', refreshModels: true });
-    expect(shouldResumeHostAfterLogin({ loggedIn: result.loggedIn, resumeMatched: false })).toBe(true);
+    expect(shouldResumeHostAfterLogin({ adapterId: 'agy', loggedIn: result.loggedIn, resumeMatched: false })).toBe(false);
+    expect(shouldSettleLogin({
+      reason: 'close',
+      adapterId: 'agy',
+      loggedIn: result.loggedIn,
+      alreadyFinished: false,
+    })).toBe('unknown');
+    expect(canStartHost({
+      adapterId: 'agy',
+      loggedIn: result.loggedIn,
+      model: result.models[0] ?? '',
+      models: result.models,
+    })).toBe(false);
   });
 });
 

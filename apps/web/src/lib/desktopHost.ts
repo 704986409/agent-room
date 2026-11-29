@@ -308,27 +308,102 @@ export interface DesktopCliLoginRefreshResult {
 
 export type LoginSettleReason = 'poll' | 'pty-exit' | 'close';
 
+export type LoginSettleDecision = 'host' | 'ready' | 'stay-logged-out' | 'unknown' | 'ignore';
+
 /**
- * Poll only finishes on a positive credential result.
- * Closing the login window or the CLI exiting (Esc to dismiss) refreshes and
- * continues hosting unless the probe is explicitly logged out.
- * Missing credentials and a resume search with no session are not logout.
+ * Gap after one login `agy models` attempt ends (success, failure, or the 2s timeout)
+ * before the next attempt. Hang cycle is 2s + 1s. Other CLIs keep a 2.5s interval.
+ */
+export const AGY_LOGIN_POLL_INTERVAL_MS = 1_000;
+
+/** agy waits {@link AGY_LOGIN_POLL_INTERVAL_MS} after each attempt. Other CLIs stay at 2.5s. */
+export function loginPollIntervalMs(adapterId: string): number {
+  return adapterId === 'agy' ? AGY_LOGIN_POLL_INTERVAL_MS : 2_500;
+}
+
+/** Do not start another agy models fetch while one is still running or the poll has stopped. */
+export function agyPollTick(input: { inFlight: boolean; stopped: boolean }): 'fetch' | 'wait' {
+  if (input.stopped || input.inFlight) return 'wait';
+  return 'fetch';
+}
+
+/** Wait after the current login attempt ends, then start the next. Not a wall-clock slot. */
+export function agyPollDelayAfterRun(): number {
+  return AGY_LOGIN_POLL_INTERVAL_MS;
+}
+
+/**
+ * Manual close stops the poll and does not start a new fetch.
+ * An in-flight fetch is the last result; otherwise use the previous one.
+ */
+export function agyLoginClosePlan(inFlight: boolean): 'wait-current' | 'use-last' {
+  return inFlight ? 'wait-current' : 'use-last';
+}
+
+/**
+ * Poll finishes other CLIs only on a positive result.
+ * agy `ready` fills the model list and closes the login window without hosting.
+ * A poll that did not parse models keeps waiting. Close uses the last result.
+ * Other CLIs still resume hosting when login is unknown.
  */
 export function shouldSettleLogin(input: {
   reason: LoginSettleReason;
   loggedIn: boolean | null;
   alreadyFinished: boolean;
-}): 'host' | 'stay-logged-out' | 'ignore' {
+  adapterId?: string;
+}): LoginSettleDecision {
   if (input.alreadyFinished) return 'ignore';
+  if (input.adapterId === 'agy') {
+    if (input.reason === 'poll' && input.loggedIn !== true) return 'ignore';
+    if (input.reason === 'pty-exit') return 'ignore';
+    if (input.loggedIn === true) return 'ready';
+    if (input.reason === 'poll') return 'ignore';
+    if (input.loggedIn === false) return 'stay-logged-out';
+    return 'unknown';
+  }
   if (input.reason === 'poll' && input.loggedIn !== true) return 'ignore';
   if (input.loggedIn === false) return 'stay-logged-out';
   return 'host';
 }
 
-/** Resume miss does not cancel hosting. Only an explicit logged-out probe does. */
-export function shouldResumeHostAfterLogin(input: { loggedIn: boolean | null; resumeMatched?: boolean }): boolean {
+/** agy never auto-starts hosting. Other CLIs still resume unless explicitly logged out. */
+export function shouldResumeHostAfterLogin(input: {
+  loggedIn: boolean | null;
+  resumeMatched?: boolean;
+  adapterId?: string;
+}): boolean {
+  if (input.adapterId === 'agy') return false;
   if (input.loggedIn === false) return false;
   return input.resumeMatched === false || input.resumeMatched === true || input.resumeMatched === undefined;
+}
+
+/** Hardcoded agy fallback models are not selectable until a live list marks the user logged in. */
+export function hostSelectableModels(input: {
+  adapterId: string;
+  loggedIn: boolean | null;
+  models: readonly string[];
+}): string[] {
+  if (input.adapterId === 'agy' && input.loggedIn !== true) return [];
+  return input.models.filter(model => model.trim().length > 0);
+}
+
+/** agy can host only after a live model list. Other CLIs are blocked only when explicitly logged out. */
+export function canStartHost(input: {
+  adapterId: string;
+  loggedIn: boolean | null;
+  model: string;
+  models: readonly string[];
+}): boolean {
+  const models = hostSelectableModels(input);
+  if (!input.model || !models.includes(input.model)) return false;
+  if (input.adapterId === 'agy') return input.loggedIn === true;
+  return input.loggedIn !== false;
+}
+
+/** agy needs the login button whenever models have not been fetched. Other CLIs only when logged out. */
+export function needsCliLogin(input: { adapterId: string; loggedIn: boolean | null }): boolean {
+  if (input.adapterId === 'agy') return input.loggedIn !== true;
+  return input.loggedIn === false;
 }
 
 /** Keep the current model when it is still offered; otherwise take the first refreshed id. */
@@ -342,7 +417,7 @@ export function mergeRefreshedModels(current: readonly string[], refreshed: read
 export async function refreshDesktopCliLoginAuth(
   adapterId: string,
   fetchImpl: typeof fetch = fetch,
-  options?: { refreshModels?: boolean },
+  options?: { refreshModels?: boolean; loginPoll?: boolean },
 ): Promise<DesktopCliLoginRefreshResult> {
   const id = adapterId.trim();
   if (!id) throw new Error('adapter_id');
@@ -354,7 +429,11 @@ export async function refreshDesktopCliLoginAuth(
         'content-type': 'application/json',
         'x-agent-room-desktop': '1',
       },
-      body: JSON.stringify({ adapterId: id, refreshModels: options?.refreshModels === true }),
+      body: JSON.stringify({
+        adapterId: id,
+        refreshModels: options?.refreshModels === true,
+        ...(options?.loginPoll === true ? { loginPoll: true } : {}),
+      }),
     });
   } catch (error) {
     const detail = error instanceof Error ? error.message : 'network';

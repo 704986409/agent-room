@@ -5,9 +5,15 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useLocale } from '../i18n/LocaleProvider.js';
 import {
+  agyLoginClosePlan,
+  agyPollDelayAfterRun,
+  agyPollTick,
+  loginPollIntervalMs,
   refreshDesktopCliLoginAuth,
   shouldSettleLogin,
   startDesktopCliLogin,
+  type DesktopCliLoginRefreshResult,
+  type LoginSettleDecision,
   type LoginSettleReason,
 } from '../lib/desktopHost.js';
 import { desktopTerminalWsUrl, stopDesktopTerminal } from '../lib/desktopTerminal.js';
@@ -21,9 +27,9 @@ export interface CliLoginFinished {
 
 /**
  * Embedded terminal for CLI login.
- * A positive credential probe, the CLI process exiting (Esc to dismiss), or
- * closing this window all re-check auth and refresh models. Hosting continues
- * unless the probe is explicitly logged out.
+ * agy runs `agy models` (2s timeout) and waits 1s after each attempt before the next.
+ * That returns to the host dialog for a manual host. It does not start hosting.
+ * Other CLIs may still settle from the poll, PTY exit, or close and resume hosting.
  */
 export function CliLoginModal({
   adapterId,
@@ -87,7 +93,9 @@ export function CliLoginModal({
         seatIdRef.current = started.seatId;
         setSeatId(started.seatId);
         setStarting(false);
-        setStatus(tStable.current('desktopHost.loginModalHint', { cli: adapterLabel }));
+        setStatus(adapterId === 'agy'
+          ? tStable.current('desktopHost.loginModalHintAgy')
+          : tStable.current('desktopHost.loginModalHint', { cli: adapterLabel }));
         const ws = new WebSocket(desktopTerminalWsUrl(started.seatId));
         socketRef.current = ws;
         ws.binaryType = 'arraybuffer';
@@ -104,10 +112,10 @@ export function CliLoginModal({
           term.write(data);
         };
         ws.onclose = () => {
-          if (!cancelled && !finishedRef.current) {
-            setStatus(tStable.current('desktopHost.loginModalWaiting'));
-            void settle('pty-exit');
-          }
+          if (cancelled || finishedRef.current) return;
+          if (adapterId === 'agy') return;
+          setStatus(tStable.current('desktopHost.loginModalWaiting'));
+          void settle('pty-exit');
         };
         term.onData(data => {
           if (shouldDropPtyStdin(data)) return;
@@ -122,14 +130,111 @@ export function CliLoginModal({
       }
     })();
 
+    let poll: number | undefined;
+    let agyCadence: number | undefined;
+    let agyInFlight = false;
+    let agyClosed = false;
+    let agyPollTask: Promise<void> | null = null;
+    let agyLast: Pick<DesktopCliLoginRefreshResult, 'loggedIn' | 'models'> | null = null;
+
+    function stopAgyCadence() {
+      if (agyCadence !== undefined) {
+        window.clearTimeout(agyCadence);
+        agyCadence = undefined;
+      }
+    }
+
+    function scheduleAgyAfter() {
+      if (cancelled || agyClosed || finishedRef.current) return;
+      const delay = agyPollDelayAfterRun();
+      stopAgyCadence();
+      agyCadence = window.setTimeout(() => {
+        agyCadence = undefined;
+        void runAgyPoll();
+      }, delay);
+    }
+
+    async function finishLogin(decision: LoginSettleDecision, result: { loggedIn: boolean | null; models: string[] }) {
+      if (cancelled || finishedRef.current || decision === 'ignore') {
+        settlingRef.current = false;
+        return;
+      }
+      finishedRef.current = true;
+      window.clearInterval(poll);
+      stopAgyCadence();
+      if (decision === 'host') setStatus(tStable.current('desktopHost.loginModalSuccess'));
+      else if (decision === 'ready') setStatus(tStable.current('desktopHost.loginModalSuccessAgy'));
+      else if (decision === 'stay-logged-out') setStatus(tStable.current('desktopHost.loginStillRequired'));
+      const id = seatIdRef.current;
+      if (id) await stopDesktopTerminal(id).catch(() => { /* ignore */ });
+      const models = adapterId === 'agy' && result.loggedIn === true ? result.models : (adapterId === 'agy' ? [] : result.models);
+      onFinishedRef.current({
+        loggedIn: result.loggedIn,
+        models,
+        continueHost: decision === 'host',
+      });
+    }
+
+    async function runAgyPoll() {
+      if (agyPollTick({ inFlight: agyInFlight, stopped: cancelled || agyClosed || finishedRef.current }) !== 'fetch') return;
+      agyInFlight = true;
+      const task = (async () => {
+        try {
+          const full = await refreshDesktopCliLoginAuth(adapterId, fetch, { refreshModels: true, loginPoll: true });
+          agyLast = { loggedIn: full.loggedIn, models: full.models };
+          if (cancelled || finishedRef.current) return;
+          const decision = shouldSettleLogin({
+            reason: 'poll',
+            adapterId,
+            loggedIn: full.loggedIn,
+            alreadyFinished: false,
+          });
+          if (decision === 'ready') await finishLogin(decision, full);
+        } catch {
+          if (!agyLast) agyLast = { loggedIn: null, models: [] };
+        } finally {
+          agyInFlight = false;
+        }
+      })();
+      agyPollTask = task;
+      try {
+        await task;
+      } finally {
+        if (agyPollTask === task) agyPollTask = null;
+        if (!cancelled && !agyClosed && !finishedRef.current) scheduleAgyAfter();
+      }
+    }
+
     async function settle(reason: LoginSettleReason) {
       if (cancelled || finishedRef.current) return;
+      if (adapterId === 'agy') {
+        if (reason === 'poll') {
+          await runAgyPoll();
+          return;
+        }
+        if (reason === 'pty-exit') return;
+        if (reason !== 'close') return;
+        agyClosed = true;
+        window.clearInterval(poll);
+        stopAgyCadence();
+        if (agyLoginClosePlan(agyInFlight) === 'wait-current' && agyPollTask) await agyPollTask;
+        if (cancelled || finishedRef.current) return;
+        const last = agyLast ?? { loggedIn: null, models: [] };
+        const decision = shouldSettleLogin({
+          reason: 'close',
+          adapterId,
+          loggedIn: last.loggedIn,
+          alreadyFinished: false,
+        });
+        await finishLogin(decision, last);
+        return;
+      }
       if (reason === 'poll') {
         if (settlingRef.current) return;
         try {
           const peek = await refreshDesktopCliLoginAuth(adapterId);
           if (cancelled || finishedRef.current || settlingRef.current) return;
-          if (shouldSettleLogin({ reason, loggedIn: peek.loggedIn, alreadyFinished: false }) === 'ignore') return;
+          if (shouldSettleLogin({ reason, adapterId, loggedIn: peek.loggedIn, alreadyFinished: false }) === 'ignore') return;
         } catch {
           return;
         }
@@ -139,23 +244,8 @@ export function CliLoginModal({
       try {
         const full = await refreshDesktopCliLoginAuth(adapterId, fetch, { refreshModels: true });
         if (cancelled || finishedRef.current) return;
-        const decision = shouldSettleLogin({ reason, loggedIn: full.loggedIn, alreadyFinished: false });
-        if (decision === 'ignore') {
-          settlingRef.current = false;
-          return;
-        }
-        finishedRef.current = true;
-        window.clearInterval(poll);
-        setStatus(decision === 'host'
-          ? tStable.current('desktopHost.loginModalSuccess')
-          : tStable.current('desktopHost.loginStillRequired'));
-        const id = seatIdRef.current;
-        if (id) await stopDesktopTerminal(id).catch(() => { /* ignore */ });
-        onFinishedRef.current({
-          loggedIn: full.loggedIn,
-          models: full.models,
-          continueHost: decision === 'host',
-        });
+        const decision = shouldSettleLogin({ reason, adapterId, loggedIn: full.loggedIn, alreadyFinished: false });
+        await finishLogin(decision, full);
       } catch (e) {
         settlingRef.current = false;
         if (!cancelled) setError(e instanceof Error ? e.message : tStable.current('common.unknownError'));
@@ -163,13 +253,19 @@ export function CliLoginModal({
     }
 
     settleRef.current = reason => { void settle(reason); };
-    const poll = window.setInterval(() => {
-      void settle('poll');
-    }, 2500);
+    if (adapterId === 'agy') {
+      void runAgyPoll();
+    } else {
+      poll = window.setInterval(() => {
+        void settle('poll');
+      }, loginPollIntervalMs(adapterId));
+    }
 
     return () => {
       cancelled = true;
+      agyClosed = true;
       window.clearInterval(poll);
+      stopAgyCadence();
       window.removeEventListener('resize', onResize);
       const ws = socketRef.current;
       socketRef.current = null;

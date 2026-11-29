@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { DetectResult } from './adapter.js';
+import { captureAgyModels } from './modelsList.js';
 
 /** Auth-only probe result. Never starts a chat turn. */
 export interface CliAuthStatus {
@@ -11,7 +12,11 @@ export interface CliAuthStatus {
   detail?: string;
 }
 
-type AuthProbe = (command: string, env?: NodeJS.ProcessEnv) => Promise<CliAuthStatus>;
+type AuthProbe = (
+  command: string,
+  env?: NodeJS.ProcessEnv,
+  options?: { timeoutMs?: number; fresh?: boolean },
+) => Promise<CliAuthStatus>;
 
 const authCache = new Map<string, CliAuthStatus>();
 let authInflight: Promise<void> | null = null;
@@ -114,7 +119,10 @@ async function probeCursor(command: string, env?: NodeJS.ProcessEnv): Promise<Cl
   return { loggedIn: null, detail: text.trim().slice(0, 200) || 'agent status unknown' };
 }
 
-/** Official Antigravity CLI credential file. Presence is positive evidence only. */
+/**
+ * Official Antigravity CLI credential file. Reference only.
+ * Presence, absence, emptiness, and readability are not login decisions.
+ */
 export function agyTokenPath(home = homedir()): string {
   return join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
 }
@@ -164,80 +172,59 @@ function agyExplicitLogout(text: string): boolean {
 }
 
 /**
- * Credential file contents are never returned. A missing file, an empty file,
- * or a resume search with no session is unknown — not logged out.
- * Explicit CLI logout text is the only negative signal, and banner text cannot
- * override that or count as logged in.
+ * Login follows `agy models`, not the credential file.
+ * A non-empty parse is logged in. Existing logout text is logged out.
+ * Banner / plan / account copy is not logged in. A resume miss is not logout.
+ * The credential file is ignored: present, missing, empty, or unreadable
+ * never decides the result on its own.
  */
 export function resolveAgyLogin(input: {
-  credential: AgyCredentialKind;
+  credential?: AgyCredentialKind;
   cliText?: string;
   resumeMatched?: boolean;
+  models?: readonly string[];
+  timedOut?: boolean;
+  spawnFailed?: boolean;
 }): CliAuthStatus {
   const text = input.cliText ?? '';
-  if (input.credential === 'token') {
-    return { loggedIn: true, detail: 'agy credential present' };
-  }
+  const models = (input.models ?? []).map(model => model.trim()).filter(Boolean);
   // Banner / plan / account copy must not become loggedIn true.
   if (agyCliTextGrantsLogin(text)) {
     return { loggedIn: true, detail: 'agy cli text' };
   }
-  if (text.trim() && agyExplicitLogout(text)) {
+  // A parsed model list is the only positive signal. Timeout and spawn failure
+  // discard partial output before it reaches this list.
+  if (!input.timedOut && !input.spawnFailed && models.length > 0) {
+    return { loggedIn: true, detail: 'agy models' };
+  }
+  if (text.trim() && (agyExplicitLogout(text) || looksLoggedOut(text))) {
     return { loggedIn: false, detail: 'agy cli reported logged out' };
   }
-  // A resume search with no session is not logout. Fall through on purpose.
+  // A resume search with no session is not logout.
   if (input.resumeMatched === false) {
-    /* credential result below */
+    /* fall through */
   }
-  if (input.credential === 'empty') {
-    return { loggedIn: null, detail: 'agy credential file empty' };
-  }
-  if (input.credential === 'unreadable') {
-    return { loggedIn: null, detail: 'agy credential unreadable' };
-  }
-  return { loggedIn: null, detail: 'agy credential file absent' };
+  if (input.spawnFailed) return { loggedIn: null, detail: 'agy models spawn failed' };
+  if (input.timedOut) return { loggedIn: null, detail: 'agy models timeout' };
+  return { loggedIn: null, detail: 'agy models unavailable' };
 }
 
-function kindFromCredentialRaw(raw: string): 'token' | 'empty' {
-  const trimmed = raw.trim();
-  if (!trimmed) return 'empty';
-  try {
-    const json = JSON.parse(trimmed) as { access_token?: unknown; token?: unknown; refresh_token?: unknown };
-    const hasKnown = [json.access_token, json.token, json.refresh_token]
-      .some(value => typeof value === 'string' && value.length > 0);
-    if (hasKnown) return 'token';
-  } catch {
-    // Non-JSON token material still counts as a stored credential.
-    return 'token';
-  }
-  // Non-empty JSON without the known keys is still a stored session file.
-  return 'token';
-}
-
-function readAgyCredentialKind(env: NodeJS.ProcessEnv): AgyCredentialKind {
-  const paths = agyHomeDirs(env).map(home => agyTokenPath(home));
-  let sawEmpty = false;
-  let sawUnreadable = false;
-  for (const path of paths) {
-    if (!existsSync(path)) continue;
-    try {
-      const kind = kindFromCredentialRaw(readFileSync(path, 'utf8'));
-      if (kind === 'token') return 'token';
-      sawEmpty = true;
-    } catch {
-      sawUnreadable = true;
-    }
-  }
-  if (sawUnreadable) return 'unreadable';
-  if (sawEmpty) return 'empty';
-  return 'missing';
-}
-
-async function probeAgy(_command: string, env: NodeJS.ProcessEnv = process.env): Promise<CliAuthStatus> {
-  // Do not scrape the login terminal. Banner / plan text is not authentication,
-  // and a missing credential file is not proof of logout.
+async function probeAgy(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { timeoutMs?: number; fresh?: boolean },
+): Promise<CliAuthStatus> {
+  // One `agy models` run. Credential files are not consulted.
+  // Login poll passes 2s + fresh; boot and the host dialog omit both and stay at 12s.
+  const run = await captureAgyModels(command, env, {
+    timeoutMs: options?.timeoutMs,
+    fresh: options?.fresh,
+  });
   return resolveAgyLogin({
-    credential: readAgyCredentialKind(env),
+    cliText: run.text,
+    models: run.models,
+    timedOut: run.timedOut,
+    spawnFailed: run.spawnFailed,
     resumeMatched: false,
   });
 }
@@ -281,12 +268,21 @@ export async function probeCliAuth(
   adapterId: string,
   command: string,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { agyTimeoutMs?: number; agyFresh?: boolean },
 ): Promise<CliAuthStatus> {
   const probe = PROBES[adapterId];
   if (!probe) return { loggedIn: null, detail: `no auth probe for ${adapterId}` };
-  if (!commandExists(command)) return { loggedIn: false, detail: `command missing: ${command}` };
+  if (!commandExists(command)) {
+    // A missing agy binary is a failed spawn, not a confirmed logout.
+    // Keep the path out of the detail so refresh logs stay free of credential locations.
+    if (adapterId === 'agy') return { loggedIn: null, detail: 'agy models spawn failed' };
+    return { loggedIn: false, detail: `command missing: ${command}` };
+  }
   try {
-    return await probe(command, env);
+    const probeOptions = adapterId === 'agy'
+      ? { timeoutMs: options?.agyTimeoutMs, fresh: options?.agyFresh }
+      : undefined;
+    return await probe(command, env, probeOptions);
   } catch (error) {
     return { loggedIn: null, detail: error instanceof Error ? error.message : 'auth probe failed' };
   }

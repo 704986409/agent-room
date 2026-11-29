@@ -21,7 +21,7 @@ import {
 } from './src/mcpconfig.js';
 import { SecretRegistry } from './src/redact.js';
 import { clearAuthCache, getCachedAuth, setCachedAuth } from './src/cliAuth.js';
-import { clearLiveModels } from './src/modelsList.js';
+import { clearLiveModels, getLiveModels } from './src/modelsList.js';
 import { clearDetectCache } from './src/detectCache.js';
 
 function tomlAssigned(toml: string, key: string): string {
@@ -403,12 +403,15 @@ describe('local control server', () => {
     }
   });
 
-  it('hosts agy when the credential file is absent and resume has no match', async () => {
+  it('hosts agy when model fetch is unknown and resume has no match', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'wake-control-agy-auth-'));
+    const script = join(directory, 'agy');
+    await writeFile(script, '#!/bin/sh\necho temporary failure\nexit 1\n');
+    await chmod(script, 0o755);
     const secrets = new SecretRegistry();
     clearAuthCache();
     clearLiveModels();
-    const adapters = adapterMap(async () => ({ installed: true, path: '/usr/bin/agy' }), ['agy']);
+    const adapters = adapterMap(async () => ({ installed: true, path: script }), ['agy']);
     const daemon = new WakeDaemon({
       api: {
         async register() { return { roomInstanceId: 'ri', seatId: 'st', scanFrom: 0 }; },
@@ -445,10 +448,11 @@ describe('local control server', () => {
     });
     try {
       const deadline = Date.now() + 3_000;
-      while (Date.now() < deadline && getCachedAuth('agy')?.detail !== 'agy credential file absent') {
+      while (Date.now() < deadline && getCachedAuth('agy')?.detail !== 'agy models unavailable') {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
-      expect(getCachedAuth('agy')).toMatchObject({ loggedIn: null, detail: 'agy credential file absent' });
+      expect(getCachedAuth('agy')).toMatchObject({ loggedIn: null, detail: 'agy models unavailable' });
+      expect(getLiveModels('agy')).toBeUndefined();
       const hosted = await fetch(`http://127.0.0.1:${control.port}/api/desktop/host`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', origin: roomOrigin, 'x-agent-room-desktop': '1' },
@@ -1119,12 +1123,17 @@ describe('cli install gate', () => {
 });
 
 describe('agy login refresh', () => {
-  it('refreshes the model list without treating a missing credential file as logged out', async () => {
+  it('logs in from one agy models fetch and does not spawn a second time', async () => {
     const home = await mkdtemp(join(tmpdir(), 'wake-agy-refresh-'));
     const script = join(home, 'agy');
-    const flash = 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)';
-    const pro = 'gemini-3.1-pro-high\tGemini 3.1 Pro (High)';
-    await writeFile(script, `#!/bin/sh\nprintf '%s\\n' '${flash}' '${pro}'\n`);
+    const countPath = join(home, 'agy-models-count');
+    await writeFile(script, [
+      '#!/bin/sh',
+      'dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
+      'printf \'x\\n\' >> "$dir/agy-models-count"',
+      'printf \'%s\\n\' \'Fetching available models...\' \'gemini-3.8-flash-high\tGemini 3.8 Flash (High)\' \'gemini-3.1-pro-high\tGemini 3.1 Pro (High)\'',
+      '',
+    ].join('\n'));
     await chmod(script, 0o755);
     clearAuthCache();
     clearDetectCache();
@@ -1135,7 +1144,23 @@ describe('agy login refresh', () => {
       adapters: adapterMap(async () => ({ installed: true, path: script }), ['agy']),
       run: async () => { throw new Error('unexpected command'); },
     });
+    const count = async () => {
+      try {
+        const raw = await readFile(countPath, 'utf8');
+        return raw.split('\n').filter(line => line.length > 0).length;
+      } catch {
+        return 0;
+      }
+    };
     try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && getCachedAuth('agy')?.detail !== 'agy models') {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(getCachedAuth('agy')).toMatchObject({ loggedIn: true, detail: 'agy models' });
+      expect(await count()).toBe(1);
+      expect(getLiveModels('agy')).toEqual(['gemini-3.8-flash-high', 'gemini-3.1-pro-high']);
       const response = await post(control, '/api/desktop/cli-login/refresh', {
         adapterId: 'agy',
         refreshModels: true,
@@ -1148,10 +1173,13 @@ describe('agy login refresh', () => {
         models?: string[];
       };
       expect(body.ok).toBe(true);
-      expect(body.loggedIn).toBeNull();
-      expect(body.detail).toBe('agy credential file absent');
-      expect(body.detail).not.toMatch(/access_token|refresh_token|\{/);
+      expect(body.loggedIn).toBe(true);
+      expect(body.detail).toBe('agy models');
+      expect(body.detail).not.toContain(home);
+      expect(body.detail).not.toMatch(/access_token|refresh_token|antigravity-oauth-token/);
       expect(body.models).toEqual(['gemini-3.8-flash-high', 'gemini-3.1-pro-high']);
+      expect(getLiveModels('agy')).toEqual(['gemini-3.8-flash-high', 'gemini-3.1-pro-high']);
+      expect(await count()).toBe(2);
     } finally {
       await control.close();
       clearLiveModels();

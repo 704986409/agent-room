@@ -16,7 +16,7 @@ import { deviceCredentialKey, pairComplete, pairWithLogin, restoreDeviceFromCred
 import type { SecretRegistry } from './redact.js';
 import { writeState, type DaemonState } from './state.js';
 import { readOsClipboardText } from './clipboard.js';
-import { modelsForAdapter, refreshAdapterModels } from './modelsList.js';
+import { agyModelsCapturePending, agyModelsTimeoutFor, getLiveModels, invalidateAgyModelCache, modelsForAdapter, refreshAdapterModels } from './modelsList.js';
 import {
   beginDetectRefresh,
   detectCacheAgeMs,
@@ -296,11 +296,11 @@ export async function startControlServer(options: ControlServerOptions): Promise
   // Skip detect when another boot path (or a prior warm) already filled the cache.
   if (detectCacheSize() === 0) {
     void beginDetectRefresh(options.adapters.values()).then(() => {
-      void refreshAdapterModels(options.adapters.values());
+      void refreshAdapterModels(options.adapters.values(), undefined, authProbeEnv());
       void kickAuthRefresh(options.adapters.values(), authProbeEnv());
     });
   } else {
-    void refreshAdapterModels(options.adapters.values());
+    void refreshAdapterModels(options.adapters.values(), undefined, authProbeEnv());
     void kickAuthRefresh(options.adapters.values(), authProbeEnv());
   }
   const pairingDeps = (): PairingDeps => ({
@@ -899,10 +899,18 @@ export async function startControlServer(options: ControlServerOptions): Promise
     const detected = getCachedDetect(adapterId) ?? await adapter.detect();
     const command = detected.path || adapter.command;
     invalidateAuth(adapterId);
-    options.log.write(`[cli-login] refresh auth adapter=${adapterId}`);
+    const loginPoll = adapterId === 'agy' && body.loginPoll === true;
+    const agyTimeoutMs = adapterId === 'agy' ? agyModelsTimeoutFor(loginPoll) : undefined;
+    // Login poll is 2s and must not join a 12s boot capture. Same timeout still joins.
+    if (adapterId === 'agy' && !loginPoll && !agyModelsCapturePending(agyTimeoutMs)) {
+      invalidateAgyModelCache();
+    }
+    options.log.write(`[cli-login] refresh auth adapter=${adapterId}${loginPoll ? ' loginPoll=1' : ''}`);
     let status;
     try {
-      status = await probeCliAuth(adapterId, command, authProbeEnv());
+      status = await probeCliAuth(adapterId, command, authProbeEnv(), loginPoll
+        ? { agyTimeoutMs, agyFresh: true }
+        : undefined);
       setCachedAuth(adapterId, status);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'auth_refresh_failed';
@@ -910,9 +918,16 @@ export async function startControlServer(options: ControlServerOptions): Promise
       return { status: 400, body: { error: message } };
     }
     let models = [...modelsForAdapter(adapter)];
-    if (body.refreshModels === true) {
+    if (adapterId === 'agy') {
+      // probe already ran `agy models` and wrote liveModels. Do not spawn again.
+      const live = getLiveModels(adapterId);
+      if (live?.length) {
+        adapter.setModels?.([...live]);
+        models = [...live];
+      }
+    } else if (body.refreshModels === true) {
       try {
-        await refreshAdapterModels([adapter]);
+        await refreshAdapterModels([adapter], undefined, authProbeEnv());
         models = [...modelsForAdapter(adapter)];
       } catch (error) {
         const message = error instanceof Error ? error.message : 'model_refresh_failed';
