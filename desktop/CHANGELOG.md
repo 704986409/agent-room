@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.27-v7 (pack)
+
+App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v7** / `desktop-v0.1.27-v7`.
+
+- Hosted Gemini (agy): write official `trustedWorkspaces` before spawn so the trust-folder prompt does not block a new seat.
+- First-run/wake no longer requires probing `AGENTS.md` with the shell, so the shell/file approval prompts do not appear. Allow list stays narrow (`mcp(agent-room/*)` only).
+- Eager `room_listen` / `room_send` / `room_sleep`, and prompts use `mcp_agent-room_room_*` or `call_mcp_tool` with `ServerName=agent-room`.
+- Global and seat MCP configs are the same stdio `agent-room` mcp-shim (no seatKey in the file; other global servers kept). One-click default remains `https://ai-room.pupgo.top/mcp`.
+
 ## 0.1.27-v6 (pack)
 
 App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v6** / `desktop-v0.1.27-v6`.
