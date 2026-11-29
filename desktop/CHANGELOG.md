@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.27-v6 (pack)
+
+App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v6** / `desktop-v0.1.27-v6`.
+
+- Gemini login follows `agy models` (cache on success); mid-login poll is 2s timeout with process-tree kill, then a 1s gap.
+- Success closes the login window and kills the login CLI; it does not auto-start hosting.
+- Non-login `agy models` probes keep the 12s timeout and also kill the process tree on timeout.
+
+
 ## 0.1.27-v3 (pack)
 
 App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v3** / `desktop-v0.1.27-v3`.
