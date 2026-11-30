@@ -5,6 +5,7 @@ export class WakeTestRedis {
   readonly values = new Map<string, string>();
   readonly lists = new Map<string, string[]>();
   readonly sets = new Map<string, Set<string>>();
+  readonly hashes = new Map<string, Map<string, string>>();
   readonly expires = new Map<string, number>();
   readonly commands: (readonly (string | number)[])[] = [];
   beforeEval?: (script: string, keys: string[], args: string[]) => void;
@@ -20,11 +21,21 @@ export class WakeTestRedis {
     for (const command of commands) results.push(await this.command<T>(command));
     return results;
   }
+  private expired(key: string): boolean {
+    if ((this.expires.get(key) ?? Infinity) > this.now) return false;
+    this.values.delete(key);
+    this.sets.delete(key);
+    this.hashes.delete(key);
+    this.expires.delete(key);
+    return true;
+  }
   private get(key: string): string | null {
-    if ((this.expires.get(key) ?? Infinity) <= this.now) {
-      this.values.delete(key); this.sets.delete(key); this.expires.delete(key);
-    }
+    this.expired(key);
     return this.values.get(key) ?? null;
+  }
+  private hasKey(key: string): boolean {
+    this.expired(key);
+    return this.values.has(key) || this.sets.has(key) || this.hashes.has(key) || this.lists.has(key);
   }
   private put(key: string, value: string, expiry?: number): void {
     this.values.set(key, value);
@@ -53,8 +64,9 @@ export class WakeTestRedis {
         const had = this.values.delete(item);
         const hadSet = this.sets.delete(item);
         const hadList = this.lists.delete(item);
+        const hadHash = this.hashes.delete(item);
         this.expires.delete(item);
-        if (had || hadSet || hadList) removed += 1;
+        if (had || hadSet || hadList || hadHash) removed += 1;
       }
       return removed;
     }
@@ -88,7 +100,33 @@ export class WakeTestRedis {
       this.lists.set(key!, list.slice(from, to + 1));
       return 'OK';
     }
-    if (name === 'EXPIRE' || name === 'EXPIREAT') return 1;
+    if (name === 'HSET') {
+      this.expired(key!);
+      const hash = this.hashes.get(key!) ?? new Map<string, string>();
+      for (let i = 2; i + 1 < command.length; i += 2) hash.set(String(command[i]), String(command[i + 1]));
+      this.hashes.set(key!, hash);
+      return 1;
+    }
+    if (name === 'HDEL') {
+      this.expired(key!);
+      const hash = this.hashes.get(key!);
+      if (!hash) return 0;
+      let removed = 0;
+      for (const field of command.slice(2).map(String)) if (hash.delete(field)) removed += 1;
+      if (hash.size === 0) this.hashes.delete(key!);
+      return removed;
+    }
+    if (name === 'HGETALL') {
+      if (this.expired(key!)) return {};
+      const hash = this.hashes.get(key!);
+      return hash ? Object.fromEntries(hash) : {};
+    }
+    if (name === 'EXPIRE') {
+      if (!this.hasKey(key!)) return 0;
+      this.expires.set(key!, this.now + Number(command[2]) * 1000);
+      return 1;
+    }
+    if (name === 'EXPIREAT') return 1;
     if (name === 'SET') {
       if (command.includes('NX') && this.get(key!) !== null) return null;
       const expiryAt = command.indexOf('PXAT');

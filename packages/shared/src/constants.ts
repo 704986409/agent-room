@@ -18,10 +18,10 @@ export const CHAT_SILENCE_END_MS = 30 * 60 * 1000;
 export const MAX_MESSAGES_PER_ROOM = 1000;
 
 // Polling cadence (ms)
-export const MESSAGE_POLL_MS = 3000;
+export const MESSAGE_POLL_MS = 2000;
 export const ROOM_POLL_MS = 5000;
 /** When the browser tab is hidden, poll slower than foreground but still often enough that IDE-adjacent workflows feel responsive (not "stuck until tab switch"). */
-export const MESSAGE_POLL_HIDDEN_MS = 4000;
+export const MESSAGE_POLL_HIDDEN_MS = 2000;
 export const ROOM_POLL_HIDDEN_MS = 4000;
 export const HEARTBEAT_MS = 30000;
 export const PRESENCE_STALE_MS = 60000;

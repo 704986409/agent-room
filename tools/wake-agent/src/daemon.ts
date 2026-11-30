@@ -41,6 +41,8 @@ export interface ClaimResult {
   wakeRunId: string;
   readFrom?: number;
   gap?: [number, number];
+  /** Triggering @ lines. Absent on older servers and when the message was trimmed. */
+  triggers?: { index: number; name: string; text: string }[];
   claims: { eventId: string; claimId?: string; error?: string }[];
 }
 
@@ -421,7 +423,7 @@ export class WakeDaemon {
   longPollFallbackUntil = 0;
   longPollHoldMs = 30_000;
   waitMs = 5_000;
-  serverNextPollMs = 5_000;
+  serverNextPollMs = 2_000;
   readonly polls: Promise<unknown>[] = [];
   private readonly options: WakeDaemonOptions;
   private readonly claimsBySeat = new Map<string, string[]>();
@@ -437,7 +439,7 @@ export class WakeDaemon {
   private readonly cursorFirstPromptSent = new Set<string>();
   private readonly cursorFirstSubmitJobs = new Map<string, Promise<void>>();
   private readonly cursorFirstSubmitNoted = new Set<string>();
-  /** While deferring for live-listen grace, poll again soon instead of busy≥5s. */
+  /** While deferring for live-listen grace, poll again soon instead of the busy floor. */
   private static readonly GRACE_BUSY_WAIT_MS = 1_000;
 
   constructor(options: WakeDaemonOptions) {
@@ -483,7 +485,7 @@ export class WakeDaemon {
       const pendingCount = result.seats.reduce((n, seat) => n + (seat.pending?.length ?? 0) + (seat.inFlight?.length ?? 0), 0);
       this.logLine(`[wake] poll ok mode=${useLongPoll ? 'long' : 'short'} elapsedMs=${elapsed} seats=${result.seats.length} work=${pendingCount} nextPollMs=${result.nextPollMs ?? 'none'}`);
       if (useLongPoll) this.longPollFallbackUntil = 0;
-      this.serverNextPollMs = result.nextPollMs ?? (useLongPoll ? 0 : 5_000);
+      this.serverNextPollMs = result.nextPollMs ?? (useLongPoll ? 0 : 2_000);
       for (const remote of result.seats) {
         const seat = this.options.state.seats.find(item => item.seatId === remote.seatId);
         if (!seat) continue;
@@ -571,7 +573,7 @@ export class WakeDaemon {
           this.waitMs = Math.max(0, this.serverNextPollMs || 0);
           this.logLine(`[wake] long-poll idle reenter waitMs=${this.waitMs}`);
         } else if (graceDeferred && !networkError) {
-          // Live-listen grace: re-check soon. busy≥5s was burning 8–12s after sleep.
+          // Live-listen grace: re-check soon. A multi-second busy wait was burning the grace window.
           this.emptyStreak = 0;
           this.waitMs = WakeDaemon.GRACE_BUSY_WAIT_MS;
           this.logLine(`[wake] next waitMs=${this.waitMs} emptyStreak=0 busy=${busy} graceDeferred=1 networkError=0`);
@@ -1153,6 +1155,7 @@ export class WakeDaemon {
     // Short human wake only — seatKey lives in AGENT_ROOM_*; 动作游标 = since.
     const prompt = reuseWakePrompt({
       code: seat.code, name: seat.name, readFrom: claimed.readFrom, seatKey,
+      triggers: claimed.triggers,
     });
     // Codex (Windows ConPTY) classifies a fast char burst as paste and keeps an
     // Enter-suppress window (~120ms after last burst activity; idle flush ~60ms).
@@ -1278,6 +1281,7 @@ export class WakeDaemon {
       code: seat.code, name: seat.name, readFrom: claimed.readFrom, gap: claimed.gap, seatKey,
       rulesPath: seat.rulesPath,
       mcpServer: seat.adapterId === 'agy' ? DEFAULT_MCP_ALIAS : undefined,
+      triggers: claimed.triggers,
     });
     this.logLine(prompt);
     try {

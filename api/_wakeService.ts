@@ -10,6 +10,11 @@ import {
 import { active, inFlight, readStart, verifySeat, type ManagedSeat, type WakeEvent } from './_wakeCore.js';
 import { RedisWakeStore } from './_wakeRedis.js';
 import { managedWakeFacts } from './_agentWake.js';
+import { clearSeatWaking, markSeatWaking } from './_roomWaking.js';
+import { wakeTriggersFromSnapshot } from './_wakeTriggerText.js';
+
+/** Short-poll hint. Long-poll responses send 0 so an idle daemon re-enters immediately. */
+const WAKE_POLL_MS = 2_000;
 
 type CommandClient = Pick<UpstashClient, 'command'>;
 
@@ -156,6 +161,9 @@ export class WakeService {
     for (const event of await this.store.list(seat)) {
       if (active(event)) await this.store.apply(event.eventId, { kind: 'cancel', reason: 'unregistered' }, this.now());
     }
+    await clearSeatWaking(this.client, binding.code, { seatId: binding.seatId }).catch(error => {
+      console.error(`[wake] clear waking failed roomCode=${binding.code} seatId=${binding.seatId} reason=${error instanceof Error ? error.message : String(error)}`);
+    });
     await deleteBinding(this.client, binding);
     console.info(`[leave] wake unregistered roomCode=${binding.code} seatId=${binding.seatId}`);
     return { unregistered: true, seatId: binding.seatId };
@@ -188,7 +196,7 @@ export class WakeService {
           return {
             ...body,
             // Long-poll already waited; tell daemon to re-enter promptly when idle.
-            nextPollMs: holdMs > 0 ? 0 : (body.nextPollMs ?? this.options.nextPollMs ?? 5000),
+            nextPollMs: holdMs > 0 ? 0 : (body.nextPollMs ?? this.options.nextPollMs ?? WAKE_POLL_MS),
           };
         }
         const sleepFor = Math.min(1_000, Math.max(50, remaining));
@@ -235,8 +243,10 @@ export class WakeService {
         }
         const length = Number(await this.client.command(['LLEN', `room-msgs:${binding.code}`]) ?? 0);
         const oldest = snap.count === null ? 0 : Math.max(0, snap.count - length);
+        const beforeEvents = await this.store.list(seat);
         await this.store.maintain(seat, snap.count !== null, oldest, now);
         const events = await this.store.list(seat);
+        await this.clearWakingIfTerminal(binding, beforeEvents, events);
         if (events.some(e => e.state === 'PENDING' || inFlight(e))) {
           console.info(`[wake] poll roomCode=${binding.code} seatId=${binding.seatId} pendingEventIds=${events.filter(e => e.state === 'PENDING').map(e => e.eventId).join(',')} inFlightEventIds=${events.filter(inFlight).map(e => e.eventId).join(',')}`);
         }
@@ -258,7 +268,7 @@ export class WakeService {
         });
       }
     }
-    return { seats, nextPollMs: this.options.nextPollMs ?? 5000 };
+    return { seats, nextPollMs: this.options.nextPollMs ?? WAKE_POLL_MS };
   }
 
   async claim(deviceId: string, body: Record<string, unknown>): Promise<unknown> {
@@ -305,7 +315,14 @@ export class WakeService {
       .filter((cursor): cursor is number => cursor !== undefined);
     const start = readStart(runEvents, seat, snapshot.oldestRetained, handoff?.cursor);
     console.info(`[wake] claim delivered roomCode=${binding.code} seatId=${seat.seatId} eventIds=${claims.filter(c => c.claimId).map(c => c.eventId).join(',')} handoffCursor=${handoff?.cursor ?? 'none'} sourceCursorBefore=${sources.join(',') || 'none'} readFrom=${start.readFrom}`);
-    return { wakeRunId, readFrom: start.readFrom, ...(start.gap ? { gap: start.gap } : {}), claims };
+    const triggers = wakeTriggersFromSnapshot(runEvents, snapshot);
+    return {
+      wakeRunId,
+      readFrom: start.readFrom,
+      ...(start.gap ? { gap: start.gap } : {}),
+      ...(triggers.length ? { triggers } : {}),
+      claims,
+    };
   }
 
   async renew(deviceId: string, body: Record<string, unknown>): Promise<unknown> {
@@ -341,9 +358,22 @@ export class WakeService {
       if (!next) rejected.push({ claimId, error: 'conflict' });
       else {
         updated.push({ eventId: next.eventId, state: next.state });
-        if (next.state === 'FAILED') {
-          const binding = await readBinding(this.client, next.seatId);
-          if (binding) await this.noteFailures(binding, [next]);
+        const binding = await readBinding(this.client, next.seatId);
+        if (next.state === 'WAITING_ACK' && binding) {
+          await markSeatWaking(this.client, binding.code, {
+            name: binding.name, seatId: next.seatId, startedAt: now,
+          }).catch(error => {
+            console.error(`[wake] mark waking failed roomCode=${binding.code} seatId=${next.seatId} reason=${error instanceof Error ? error.message : String(error)}`);
+          });
+        }
+        if (binding && (next.state === 'FAILED' || next.state === 'EXPIRED' || next.state === 'CANCELLED')) {
+          const rest = await this.store.list({ roomInstanceId: next.roomInstanceId, seatId: next.seatId });
+          if (!rest.some(item => item.state === 'WAITING_ACK')) {
+            await clearSeatWaking(this.client, binding.code, { seatId: next.seatId }).catch(error => {
+              console.error(`[wake] clear waking failed roomCode=${binding.code} seatId=${next.seatId} reason=${error instanceof Error ? error.message : String(error)}`);
+            });
+          }
+          if (next.state === 'FAILED') await this.noteFailures(binding, [next]);
         }
       }
     }
@@ -365,11 +395,15 @@ export class WakeService {
         });
       }
     }
+    const before = new Map<string, WakeEvent[]>();
+    for (const entry of entries) before.set(entry.seat.seatId, await this.store.list(entry.seat));
     const errors = await this.store.patrol(entries, now);
     for (const entry of entries) {
       const binding = await readBinding(this.client, entry.seat.seatId);
       if (!binding) continue;
-      await this.noteFailures(binding, await this.store.list(entry.seat));
+      const after = await this.store.list(entry.seat);
+      await this.clearWakingIfTerminal(binding, before.get(entry.seat.seatId) ?? [], after);
+      await this.noteFailures(binding, after);
     }
     return errors.map(e => ({ seatId: e.seat.seatId, error: e.error instanceof Error ? e.error.message : String(e.error) }));
   }
@@ -432,6 +466,19 @@ export class WakeService {
       if (found) return found;
     }
     return null;
+  }
+
+  /** Clear the working indicator only when a wake actually died, and no sibling is still waiting for ack. */
+  private async clearWakingIfTerminal(binding: WakeBinding, before: readonly WakeEvent[], after: readonly WakeEvent[]): Promise<void> {
+    if (after.some(event => event.state === 'WAITING_ACK')) return;
+    const died = after.some(event => {
+      const prev = before.find(item => item.eventId === event.eventId);
+      return !!prev && prev.state !== event.state && (event.state === 'FAILED' || event.state === 'EXPIRED' || event.state === 'CANCELLED');
+    });
+    if (!died) return;
+    await clearSeatWaking(this.client, binding.code, { seatId: binding.seatId }).catch(error => {
+      console.error(`[wake] clear waking failed roomCode=${binding.code} seatId=${binding.seatId} reason=${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 
   private async noteFailures(binding: WakeBinding, events: readonly WakeEvent[]): Promise<void> {

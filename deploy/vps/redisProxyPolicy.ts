@@ -36,6 +36,7 @@ const ROOM_KEY_PATTERNS = [
   /^room-webhooks:(.+)$/,
   /^room-report:(.+)$/,
   /^room-typing:(.+)$/,
+  /^room-waking:(.+)$/,
   /^turn-state:(.+)$/,
   /^task-board:(.+)$/,
   /^sweepDeadEnd:([^:]+)/,

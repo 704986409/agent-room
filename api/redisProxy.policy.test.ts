@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import { commandExposesSensitiveKey, isSensitiveRedisKey } from '../deploy/vps/redisProxyPolicy.js';
+import { commandExposesSensitiveKey, isSensitiveRedisKey, roomCodeFromRedisKey } from '../deploy/vps/redisProxyPolicy.js';
 
 process.env.WEB_PROXY_TOKEN = 'proxy-token';
 process.env.SRH_WEB_URL = 'https://proxy-upstream.invalid';
@@ -16,6 +16,8 @@ describe('sensitive key prefixes', () => {
       expect(isSensitiveRedisKey(key), key).toBe(true);
     }
     expect(isSensitiveRedisKey('room:ABC-DEF-GHJ')).toBe(false);
+    expect(isSensitiveRedisKey('room-waking:ABC-DEF-GHJ')).toBe(false);
+    expect(roomCodeFromRedisKey('room-waking:ABC-DEF-GHJ')).toBe('ABC-DEF-GHJ');
     expect(commandExposesSensitiveKey(['GET', 'session:abc'])).toBe('session:abc');
     expect(commandExposesSensitiveKey(['GET', 'room:ABC'])).toBeNull();
   });

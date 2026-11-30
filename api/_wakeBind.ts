@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { ROOM_TTL_SECONDS, type Room } from '@agent-room/shared';
 import type { UpstashClient } from '@agent-room/upstash-client';
 import { active, type SeatRef, type WakeEvent } from './_wakeCore.js';
+import { clearSeatWaking } from './_roomWaking.js';
 import { RedisWakeStore } from './_wakeRedis.js';
 
 export type BindingStatus = 'active' | 'rebind_required' | 'revoked';
@@ -109,7 +110,10 @@ async function mutateSeatEvents(client: CommandClient, seat: SeatRef, now: numbe
 export async function removeManagedSeat(client: CommandClient, roomInstanceId: string, seatId: string, reason: string, now: number): Promise<void> {
   const binding = await readBinding(client, seatId);
   await mutateSeatEvents(client, { roomInstanceId, seatId }, now, { kind: 'cancel', reason });
-  if (binding) await deleteBinding(client, binding);
+  if (binding) {
+    await clearSeatWaking(client, binding.code, { seatId }).catch(() => {});
+    await deleteBinding(client, binding);
+  }
 }
 
 /** Device revocation: drop managed membership, surface revoked on poll, return in-flight claims to PENDING. */

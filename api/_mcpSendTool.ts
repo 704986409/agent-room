@@ -25,6 +25,7 @@ import {
   NEXT_LISTEN,
 } from './_mcpListen.js';
 import { declaresObjectOutput, type McpProfile } from './_mcpToolDefs.js';
+import { clearSeatWaking } from './_roomWaking.js';
 
 async function findSpeaker(client: RemoteRoomClient, code: string, name: string): Promise<Participant | undefined> {
   try {
@@ -60,6 +61,9 @@ export async function dispatchRoomSend(
     reason?: string;
     metadata?: { roleAtSend?: string; turnId?: number; extendsTurn?: boolean; modeAtSend?: string };
   };
+  await clearSeatWaking(client.store, a.code, { seatId: speaker?.seatId, name: senderName }).catch(error => {
+    console.error(`[wake] clear waking failed roomCode=${a.code} reason=${error instanceof Error ? error.message : String(error)}`);
+  });
   const listed = await listMessages(client, a.code, 0);
   const cursor = Array.isArray(listed) ? listed.length : listed.cursor;
   const sendInbox = await boardInbox(client, profile, a.code, senderName, false, result?.metadata?.modeAtSend);

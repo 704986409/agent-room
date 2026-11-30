@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Message, Room } from '@agent-room/shared';
+import { parseWakingSeats, wakingKey, type WakingSeat } from '../lib/wakingSeats.js';
 import {
   HEARTBEAT_MS,
   MESSAGE_POLL_MS,
@@ -19,11 +20,13 @@ import { roomApi } from '../lib/roomWrites.js';
 interface UseRoomState {
   room: Room | null;
   messages: Message[];
+  /** Seats whose wake was injected and that have not replied yet. */
+  wakingSeats: WakingSeat[];
   error: string | null;
 }
 
 export function useRoom(code: string, selfName: string) {
-  const [state, setState] = useState<UseRoomState>({ room: null, messages: [], error: null });
+  const [state, setState] = useState<UseRoomState>({ room: null, messages: [], wakingSeats: [], error: null });
   const cursor = useRef(0);
   const clientRef = useRef(createClient(ENV.upstash));
 
@@ -54,6 +57,8 @@ export function useRoom(code: string, selfName: string) {
     const traceTag = `[useRoom:${code.slice(0, 3)}]`;
     const startedAt = Date.now();
     console.debug(traceTag, 'pullMessages.fire', { cursor: cursor.current, t: startedAt });
+    // Same 2s tick as messages. A failed read keeps the previous indicator.
+    const wakingPromise = readWakingSeats(clientRef.current, code);
     try {
       const listed = await listMessages(clientRef.current, code, cursor.current);
       const fresh = Array.isArray(listed) ? listed : listed.messages;
@@ -116,6 +121,10 @@ export function useRoom(code: string, selfName: string) {
       console.debug(traceTag, 'pullMessages.error', e);
       setState(s => ({ ...s, error: String(e) }));
     } finally {
+      const waking = await wakingPromise;
+      if (waking) {
+        setState(s => sameWaking(s.wakingSeats, waking) ? s : { ...s, wakingSeats: waking });
+      }
       inFlightRef.current = null;
     }
   }, [code]);
@@ -153,15 +162,16 @@ export function useRoom(code: string, selfName: string) {
   const forceRefresh = useCallback(async () => {
     cursor.current = 0;
     try {
-      const [r, listed, total] = await Promise.all([
+      const [r, listed, total, waking] = await Promise.all([
         getRoom(clientRef.current, code),
         listMessages(clientRef.current, code, 0),
         getMessageTotalCount(clientRef.current, code),
+        readWakingSeats(clientRef.current, code),
       ]);
       const fresh = Array.isArray(listed) ? listed : listed.messages;
       // Match server-side logical cursor (counter) so polling stays correct after LTRIM; legacy rooms fall back.
       cursor.current = total ?? (Array.isArray(listed) ? fresh.length : listed.cursor);
-      setState({ room: r, messages: fresh, error: null });
+      setState(s => ({ room: r, messages: fresh, wakingSeats: waking ?? s.wakingSeats, error: null }));
     } catch (e) {
       setState(s => ({ ...s, error: String(e) }));
     }
@@ -169,7 +179,7 @@ export function useRoom(code: string, selfName: string) {
 
   useEffect(() => {
     cursor.current = 0;
-    setState({ room: null, messages: [], error: null });
+    setState({ room: null, messages: [], wakingSeats: [], error: null });
 
     let msgTimer: ReturnType<typeof setInterval> | null = null;
     let roomTimer: ReturnType<typeof setInterval> | null = null;
@@ -273,4 +283,16 @@ export function useRoom(code: string, selfName: string) {
   }, [code, pullMessages]);
 
   return { ...state, sendMessage, refreshRoom: pullRoom, forceRefresh };
+}
+
+function readWakingSeats(client: { command?: (cmd: readonly string[]) => Promise<unknown> }, code: string): Promise<WakingSeat[] | null> {
+  return Promise.resolve()
+    .then(() => client.command?.(['HGETALL', wakingKey(code)]))
+    .then(raw => (raw === undefined ? null : parseWakingSeats(raw)))
+    .catch(() => null);
+}
+
+function sameWaking(left: readonly WakingSeat[], right: readonly WakingSeat[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((seat, index) => seat.seatId === right[index]?.seatId && seat.startedAt === right[index]?.startedAt && seat.name === right[index]?.name);
 }

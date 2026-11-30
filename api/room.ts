@@ -18,6 +18,7 @@ import {
   sweepRoom,
   RemoteRoomApiError,
 } from './_mcpRoomClient.js';
+import { clearSeatWaking } from './_roomWaking.js';
 import { RedisWakeStore } from './_wakeRedis.js';
 
 const str = (v: unknown): string =>
@@ -117,6 +118,7 @@ async function dispatchRoomHttpAction(
       }
       try {
         const seat = await new RedisWakeStore(client.store).sleep(str(p.code), name, seatKey, cursor, Date.now(), 'http');
+        await clearSeatWaking(client.store, str(p.code), { seatId: seat.seatId, name }).catch(() => {});
         return { ok: true, cursor: seat.cursor, keptHigher: seat.keptHigher, roomInstanceId: seat.roomInstanceId, seatId: seat.seatId };
       } catch (error) {
         const message = error instanceof Error ? error.message : 'seat_unauthorized';

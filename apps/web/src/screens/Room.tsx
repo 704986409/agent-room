@@ -11,8 +11,10 @@ import { MeetingCodePill } from '../components/MeetingCodePill.js';
 import { HostLocalButton } from '../components/HostLocalButton.js';
 import { MemberTerminalButton } from '../components/MemberTerminalButton.js';
 import { RoomRightColumn, shouldCollapseTerminalExpand, type RightRailTab } from '../components/RightRail.js';
+import { WakingSeatNotice } from '../components/WakingSeatNotice.js';
 import { isDesktopShell } from '../lib/desktopHost.js';
 import { rosterWithActiveSeats, terminalSeatIdFor } from '../lib/activeRoster.js';
+import { wakingSeatFor } from '../lib/wakingSeats.js';
 import { stopLocalManagedSeats } from '../lib/desktopTerminal.js';
 import type { DesktopTerminalRow } from '../lib/desktopTerminal.js';
 import { InviteAgentDialog } from '../components/InviteAgentDialog.js';
@@ -76,7 +78,7 @@ export function Room() {
     });
     return () => { cancelled = true; };
   }, [self, code, navigate]);
-  const { room, messages, error, sendMessage, refreshRoom, forceRefresh } = useRoom(code, self?.name ?? '');
+  const { room, messages, wakingSeats, error, sendMessage, refreshRoom, forceRefresh } = useRoom(code, self?.name ?? '');
   useDocumentTitle(t('page.roomTitle', { topic: room?.topic ?? t('common.loading') }));
   const [text, setText] = useState('');
   const [modeBusy, setModeBusy] = useState(false);
@@ -1011,6 +1013,7 @@ export function Room() {
                   const ptySeat = desktopShell ? terminalSeatIdFor(p, terminalRows, code) : null;
                   const canAsk = canConfigureReplyMode && p.client === 'cc' && !isMuted;
                   const presence = participantPresence(p, now, t);
+                  const waking = wakingSeatFor(p, wakingSeats);
                   // Whole-row visual fade for participants who haven't been
                   // seen in a while — keeps the row legible but signals
                   // "probably gone" without screaming about it.
@@ -1041,6 +1044,7 @@ export function Room() {
                             {presence.detail ? ` · ${presence.detail}` : ''}
                           </span>
                         </div>
+                        {waking && <WakingSeatNotice seats={[waking]} compact />}
                       </div>
                       {/*
                         Host controls — always visible (no hover-to-reveal).
@@ -1176,6 +1180,8 @@ export function Room() {
                   />
                 )));
               })()}
+
+              <WakingSeatNotice seats={wakingSeats} />
 
               {messages.length === 0 && (
                 <div className="m-auto max-w-xs px-2 text-center">

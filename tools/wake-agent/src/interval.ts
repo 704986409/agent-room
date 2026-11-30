@@ -18,7 +18,7 @@ export function nextWait(input: WaitInput): { waitMs: number; emptyStreak: numbe
     const jitter = 0.9 + (input.random ?? 0) * 0.2;
     return { waitMs: Math.max(floor, Math.min(60_000, Math.round(base * jitter))), emptyStreak: input.emptyStreak + 1 };
   }
-  if (input.busy) return { waitMs: Math.max(5_000, floor), emptyStreak: 0 };
+  if (input.busy) return { waitMs: Math.max(2_000, floor), emptyStreak: 0 };
   const step = IDLE_STEPS_MS[Math.min(input.emptyStreak, IDLE_STEPS_MS.length - 1)]!;
   return { waitMs: Math.max(step, floor), emptyStreak: input.emptyStreak + 1 };
 }

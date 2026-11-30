@@ -86,6 +86,7 @@ import {
 } from './_mcpListen.js';
 import { declaresObjectOutput, FULL_TOOLS, isRoomCreateEnabled, listTools, type McpProfile } from './_mcpToolDefs.js';
 import { managedObjectMissingSeatKey, parseManaged, settleManagedRead } from './_wakeListen.js';
+import { clearSeatWaking } from './_roomWaking.js';
 import { RedisWakeStore } from './_wakeRedis.js';
 
 export { CORE_TOOLS, FULL_TOOLS, isRoomCreateEnabled, listTools, SERVER_INSTRUCTIONS, serverInstructions } from './_mcpToolDefs.js';
@@ -700,6 +701,9 @@ async function dispatch(
       }
       try {
         const seat = await new RedisWakeStore(client.store).sleep(a.code, name, seatKey, cursor, Date.now(), 'mcp');
+        await clearSeatWaking(client.store, a.code, { seatId: seat.seatId, name }).catch(error => {
+          console.error(`[wake] clear waking failed roomCode=${a.code} seatId=${seat.seatId} reason=${error instanceof Error ? error.message : String(error)}`);
+        });
         console.info(`[listen] room_sleep roomCode=${a.code} seatId=${seat.seatId} requested=${cursor} stored=${seat.cursor} keptHigher=${seat.keptHigher ? 1 : 0}`);
         return ok({ slept: true, cursor: seat.cursor, keptHigher: seat.keptHigher, roomInstanceId: seat.roomInstanceId, seatId: seat.seatId }, [], structured);
       } catch (error) {

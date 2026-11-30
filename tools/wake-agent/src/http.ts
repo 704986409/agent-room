@@ -1,4 +1,4 @@
-import type { WakeApi } from './daemon.js';
+import type { ClaimResult, WakeApi } from './daemon.js';
 
 const WAKE_HTTP_TIMEOUT_MS = 20_000;
 /** Long-poll hold is ~30s; leave headroom above the server wait. */
@@ -49,7 +49,7 @@ export function createHttpWakeApi(
       const timeoutMs = waitMs > 0 ? WAKE_LONG_POLL_TIMEOUT_MS : WAKE_HTTP_TIMEOUT_MS;
       return post({ action: 'poll', ...(waitMs > 0 ? { waitMs } : {}) }, timeoutMs) as ReturnType<WakeApi['poll']>;
     },
-    claim: body => post({ action: 'claim', ...body }) as ReturnType<WakeApi['claim']>,
+    claim: body => post({ action: 'claim', ...body }) as Promise<ClaimResult>,
     renew: body => post({ action: 'renew', ...body }),
     progress: body => post({ action: 'progress', ...body }),
     unregister: body => post({ action: 'unregister', ...body }),

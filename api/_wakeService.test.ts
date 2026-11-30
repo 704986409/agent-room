@@ -132,7 +132,7 @@ describe('POST /api/wake', () => {
     await api.handle('Bearer token-a', { action: 'register', code: CODE, name: 'codex-a', seatKey: KEY, cursor: 3 });
     redis.commands.length = 0;
     const polled = await api.handle('Bearer token-a', { action: 'poll' });
-    expect(polled.body).toMatchObject({ nextPollMs: 5000, seats: [{ seatId: 'st_a', status: 'active', pending: [] }] });
+    expect(polled.body).toMatchObject({ nextPollMs: 2000, seats: [{ seatId: 'st_a', status: 'active', pending: [] }] });
     expect(redis.commands.filter(command => command[0] === 'EVAL' && command[1] === POLL_SNAPSHOT_SCRIPT)).toHaveLength(1);
     expect(redis.commands.some(command => command[0] === 'GET' && String(command[1]).startsWith('room:'))).toBe(false);
   });
@@ -282,5 +282,86 @@ describe('POST /api/wake', () => {
     expect(ids).toContain('st_dead');
     expect(body.seats.find(s => s.seatId === 'st_dead')!.pending).toEqual([]);
     expect(body.seats.find(s => s.seatId === 'st_a')).toBeTruthy();
+  });
+
+  it('returns cleaned triggers for the claimed message and omits a trimmed index', async () => {
+    const redis = new WakeTestRedis();
+    const api = service(redis);
+    const dirty = message(`@codex-a hello\x1b[201~\nworld\tsk-${'a'.repeat(20)}`, 10);
+    dirty.name = `Ann\n${'N'.repeat(50)}`;
+    seed(redis, room(), [dirty], 1);
+    await api.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    const polled = await api.poll('dev-a') as { seats: { pending: { eventId: string }[] }[] };
+    const eventId = polled.seats.find(seat => seat.pending.length)?.pending[0]?.eventId;
+    expect(eventId).toBe('wk:ri_1:0:st_a');
+    const claimed = await api.claim('dev-a', { eventIds: [eventId!] }) as {
+      triggers?: { index: number; name: string; text: string }[];
+    };
+    expect(claimed.triggers).toEqual([{
+      index: 0,
+      name: `Ann ${'N'.repeat(36)}`,
+      text: '@codex-a hello[201~ world [REDACTED]',
+    }]);
+    expect(JSON.stringify(claimed.triggers)).not.toContain('\u001b');
+    const { wakeTriggersFromSnapshot } = await import('./_wakeTriggerText.js');
+    expect(wakeTriggersFromSnapshot(
+      [{ sourceMessageIndex: 1 }, {}],
+      { oldestRetained: 4, messages: [] },
+    )).toEqual([]);
+  });
+
+  it('marks a seat waking on WAITING_ACK, keeps it after ack, and clears it when the event fails or is cancelled', async () => {
+    const redis = new WakeTestRedis();
+    let now = 50_000;
+    const api = service(redis, () => now);
+    const msg = message('@codex-a look', 10);
+    seed(redis, room(), [msg], 1);
+    await api.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    await api.poll('dev-a');
+    const claimed = await api.claim('dev-a', { eventIds: ['wk:ri_1:0:st_a'] }) as { claims: { claimId: string }[] };
+    const claimId = claimed.claims[0]!.claimId;
+    const started = await api.progress('dev-a', { claims: [{ claimId, status: 'resume_started' }] });
+    expect(started).toMatchObject({ updated: [{ state: 'WAITING_ACK' }] });
+    const waking = () => redis.hashes.get(`room-waking:${CODE}`)?.get('st_a');
+    expect(JSON.parse(waking()!)).toMatchObject({ name: 'codex-a', seatId: 'st_a', startedAt: now });
+    expect(redis.commands.some(command => command[0] === 'EXPIRE' && command[1] === `room-waking:${CODE}` && Number(command[2]) === 120)).toBe(true);
+    await api.store.confirmRead(CODE, 'codex-a', { seatKey: KEY }, {
+      since: 0, cursor: 1, delivered: [{ index: 0, message: { id: msg.id } }], timeoutMs: 0,
+    }, now);
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('SUCCEEDED');
+    expect(waking()).toBeTruthy();
+  });
+
+  it('clears the waking marker when the wake fails or the seat unregisters', async () => {
+    const redis = new WakeTestRedis();
+    const api = service(redis);
+    seed(redis, room(), [message('@codex-a look', 11)], 1);
+    await api.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    await api.poll('dev-a');
+    const waking = () => redis.hashes.get(`room-waking:${CODE}`)?.get('st_a');
+    const claim = async () => {
+      const body = await api.claim('dev-a', { eventIds: ['wk:ri_1:0:st_a'] }) as { claims: { claimId?: string }[] };
+      return body.claims[0]!.claimId!;
+    };
+    let claimId = await claim();
+    await api.progress('dev-a', { claims: [{ claimId, status: 'resume_started' }] });
+    await api.progress('dev-a', { claims: [{ claimId, status: 'resume_failed' }] });
+    claimId = await claim();
+    await api.progress('dev-a', { claims: [{ claimId, status: 'resume_started' }] });
+    expect(waking()).toBeTruthy();
+    await api.progress('dev-a', { claims: [{ claimId, status: 'resume_failed' }] });
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('FAILED');
+    expect(waking()).toBeUndefined();
+
+    const cancelled = new WakeTestRedis();
+    const cancelApi = service(cancelled);
+    seed(cancelled, room(), [message('@codex-a look', 12)], 1);
+    await cancelApi.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    await cancelApi.poll('dev-a');
+    const id = (await cancelApi.claim('dev-a', { eventIds: ['wk:ri_1:0:st_a'] }) as { claims: { claimId: string }[] }).claims[0]!.claimId;
+    await cancelApi.progress('dev-a', { claims: [{ claimId: id, status: 'resume_started' }] });
+    expect(cancelled.hashes.get(`room-waking:${CODE}`)?.has('st_a')).toBe(true);
+    await cancelApi.unregister('dev-a', { seatId: 'st_a' });
+    expect(cancelled.hashes.get(`room-waking:${CODE}`)?.has('st_a') ?? false).toBe(false);
   });
 });
