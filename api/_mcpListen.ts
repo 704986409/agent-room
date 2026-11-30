@@ -142,8 +142,7 @@ export const replyNowHint = (cursor: number): string =>
 
 /** Extra sentence for a hosted seat whose hold returned the @ directly.
  *  The daemon does not send the ack; the model does, and only once. */
-export const managedAckHint =
-  'Managed seat: if you have not already sent a short ack for this @, first room_send one short ack (<=15 chars, e.g. 收到，我看一下), then do the work and room_send the full reply once. Never send a second ack or a second full reply for the same @.';
+export const managedAckHint = '若这条@还没确认：先短确认再完整回复，各一次。';
 
 export function replyThenListenAction(
   code: string,

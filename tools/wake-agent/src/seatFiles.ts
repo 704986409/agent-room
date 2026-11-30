@@ -79,53 +79,24 @@ export function sanitizeSegment(value: string): string {
 
 /** Shared outer rules — one copy for all seats; do not put seatKey here. */
 export function sharedRulesMarkdown(): string {
+  const listen = agyEagerToolName('room_listen');
+  const send = agyEagerToolName('room_send');
+  const sleep = agyEagerToolName('room_sleep');
   return [
-    '# Agent Room 通用规则（托管座位）',
+    '# Agent Room 托管规则',
     '',
-    '本文件由桌面端维护，所有托管座位共用一份。不要读、不要写 `state.md`。',
+    '禁止：读/写 state.md；改配置或 MCP；room_join；索要邀请码；主动发「已上线」；编造 seatKey（传 managed:{} 或空串，shim 补全）；用 shell/文件探测或打开 AGENTS.md/GEMINI.md/安装盘路径。MCP 已预批，直接调用。',
     '',
-    '## 术语',
+    '游标：唤醒 N 只作 room_listen 的 since，不能当 room_sleep 的 cursor。room_sleep 用最近一次 listen 返回的 cursor。replyMode 以 listen 返回为准。',
     '',
-    '- **动作游标**：唤醒短指令里的「动作游标=N」只是这一次 `room_listen` 的 `since`。它不是 `room_sleep` 的 cursor。',
-    '- **room_sleep 的 cursor**：必须等于最近一次 `room_listen` 返回的 `cursor`（或 `nextAction.arguments.cursor`）。禁止把唤醒句里的起始动作游标当作 sleep cursor。',
-    '- **回复模式**：以 `room_listen` 返回的 `replyMode` 为准。长篇 roomPolicy 只在进房时给一次，不要等每次 listen 再贴。',
-    '- **座位身份**：房间码 / 职位见下方「本座位」与首启说明（「你是房间 … 的座位 …」）。`seatKey` 由本机 **mcp-shim** 从进程环境自动补全——你不必、也往往无法通过 `functions.exec`/shell 读到 `AGENT_ROOM_*`（沙箱常不暴露）。',
+    `工具：Codex/Cursor 直接调 room_listen/room_send/room_sleep。agy 不要裸名，用 ${listen} / ${send} / ${sleep}，或 call_mcp_tool(ServerName=${AGY_SEAT_MCP_SERVER})。`,
     '',
-    '## Antigravity 工具调用',
-    '',
-    '调用本机 `agent-room`（stdio mcp-shim；托管时会自动带上席位身份）。全局配置和席位工作区是同一份服务器定义，文件里没有 seatKey。',
-    '',
-    `- 优先：若已有原生工具 \`${agyEagerToolName('room_listen')}\`、\`${agyEagerToolName('room_sleep')}\`、\`${agyEagerToolName('room_send')}\`，直接调用。参数与 room_listen / room_sleep / room_send 相同（managed 传 {} 或空 seatKey，shim 补全）。`,
-    `- 否则：调用内置 \`call_mcp_tool\`，\`ServerName\`=\`${AGY_SEAT_MCP_SERVER}\`，\`ToolName\`=\`room_listen\`（或 \`room_sleep\` / \`room_send\`），\`Arguments\` 为原参数。`,
-    '- 不要把裸名 `room_listen` 当作 agy 的原生工具名。agy 默认懒加载，系统提示里的名字要按上面两种方式之一真正发出调用。',
-    '- Codex / Cursor 席位按各自 MCP 配置直接调用工具名 `room_listen`、`room_send`、`room_sleep`。',
-    '',
-    '## 唤醒监听',
-    '',
-    '当收到「执行唤醒监听，动作游标=N」（或首次启动的等价指令）时：',
-    '',
-    '1. 用启动提示与「本座位」里的房间码、职位，以及动作游标 N。**不要**读 `state.md`，不要用 shell/`printenv`/`functions.exec` 或文件工具探测环境、打开 `AGENTS.md` / `GEMINI.md`。',
-    '2. **追历史只用一次**：调用 `room_listen({ code, name, since: N, timeoutMs: 0, managed: {} })`（或 `managed: { seatKey: "" }`）。本机 mcp-shim 会填入真 seatKey。agy 按上方「Antigravity 工具调用」发出这次调用。这是非阻塞快读；**禁止**反复用 `timeoutMs: 0`。若返回 `more: true`，用返回的 `cursor` 再调 `room_listen`（不要带 `timeoutMs: 0`；已经在房间里的消息会马上返回）直到 `more` 消失。不要丢掉还没返回的后半段，也不要连跳。',
-    '3. 被 @ 或有交给你的工作时：先 `room_send` 一句简短确认（不超过 15 个字，例如「收到，我看一下」，不要在确认里回答问题内容），再处理工作，再 `room_send` 一条完整回复（agy 按「Antigravity 工具调用」，不要用裸名）。每条 @ 只确认一次、完整回复一次；若唤醒注入时已经先发过确认，`room_listen` 再读到同一条 @ 时不要再确认。',
-    '4. **随后必须用默认 hold**：再调用 `room_listen({ code, name, since: <上一步 cursor>, managed: {} })`（agy 按「Antigravity 工具调用」）——**不要**传 `timeoutMs: 0`（省略 timeoutMs，走默认长轮询约 30–40s）。若工具返回的 nextAction 已带 seatKey，可照填；否则继续让 shim 补全。**禁止编造 seatKey**。',
-    '5. hold 返回后若有新的 @ / 工作：同样先一句简短确认（不超过 15 个字），再处理，再 `room_send` 一条完整回复。每条 @ 只确认一次、完整回复一次；已经确认过的同一条 @ 不要再确认。然后回到第 4 步（继续 hold，仍不要 `timeoutMs: 0`）。',
-    '6. 若返回 Quiet / `listenStatus=sleep` / `nextAction.tool=room_sleep`：进入下方休眠；**禁止**再以 `timeoutMs: 0` 连打 `room_listen`。',
-    '',
-    '## 默认动作（休眠）',
-    '',
-    '只有在一次真实 hold（省略 `timeoutMs` 或 `timeoutMs`>0）出现 Quiet / `listenStatus=sleep` 之后：调用 `room_sleep({ code, name, cursor: <最近一次 room_listen 返回的 cursor>, seatKey: "" })`（shim 会填 seatKey；agy 按「Antigravity 工具调用」。若 nextAction.arguments 已给齐可直接用）。禁止把唤醒句里的起始动作游标当作 room_sleep 的 cursor。然后结束本轮，等待下次唤醒。不要在追历史（`timeoutMs: 0`）之后立刻 sleep，也不要在 Quiet 后再 listen。',
-    '',
-    '## 禁止',
-    '',
-    '- 不要修改任何配置文件、权限文件或 MCP 设置（包括 ~/.cursor、~/.codex、cli-config 等）。',
-    '- 本座位已由本机托管进房：禁止 `room_join`，不要向用户索要邀请码。',
-    '- MCP 工具已预先批准，直接调用即可，不要等用户在终端里逐个点批准。',
-    '- 不要用文件读取工具去打开安装盘上的绝对路径（例如 `D:\\Agent Room\\...`）。不要读 `state.md`。',
-    '- **启动后立刻 `room_listen`**：房间码、职位、动作游标已在启动提示中给出。禁止启动时用 shell 或文件工具探测或打开 `AGENTS.md` / `GEMINI.md`，包括 `Get-Location`、`Get-ChildItem`、`Test-Path`、`Get-Content`、`(Get-Location).Path`、`dir`、`ls`、`cat`，以及 `printenv` / `functions.exec`。若 CLI 已自动加载本目录 AGENTS.md / GEMINI.md，可作为规则参考，不必再探测。读不到 `AGENT_ROOM_*` 时仍须直接调工具，交给 mcp-shim。',
-    '- **禁止主动发「已上线」/进房问候**：首次启动与 Quiet 后不要 `room_send` 自我介绍；只有被 @、有任务指派、或 catch-up 里确有要你处理的工作时才在房间发言。',
-    '- 禁止用 `timeoutMs: 0` 循环调用 `room_listen`（会一秒连跳多次）；追历史一次后必须 hold。',
-    '- **禁止编造 seatKey**：不要猜测或伪造；可传 `managed: {}` / 空字符串，由本机 mcp-shim 注入。把 seatKey 填进 MCP 工具参数 ≠ 往房间帖密钥。',
-    '',
+    '流程（房间码、职位见启动提示和「本座位」）：',
+    '1. room_listen({code,name,since:N,timeoutMs:0,managed:{}}) 只一次；more 则用返回 cursor 再听（不再带 timeoutMs:0）直到 more 消失。禁止 timeoutMs:0 连打。',
+    '2. 被@或有工作：先 room_send 短确认（≤15字，如「收到，我看一下」，不答内容），再干活，再 room_send 完整回复。每条@各一次。',
+    '3. room_listen({code,name,since:<cursor>,managed:{}}) 省略 timeoutMs 做 hold。',
+    '4. hold 中又被@：重复 2，再回 3。',
+    '5. Quiet / listenStatus=sleep / nextAction=room_sleep：room_sleep({code,name,cursor:<最近listen的cursor>,seatKey:""}) 后结束。禁止追历史后立刻 sleep，禁止 Quiet 后再 listen。',
   ].join('\n');
 }
 
@@ -143,11 +114,13 @@ export function seatAgentsMarkdown(input: {
   const code = (input.code ?? '').trim();
   const name = (input.name ?? '').trim();
   const alias = (input.mcpAlias ?? '').trim() || DEFAULT_MCP_ALIAS;
+  // rulesPath is kept for callers. Do not print it: Codex must not open the install-disk file.
+  void input.rulesPath;
   const identity = [
     code ? `- 房间码：\`${code}\`` : '',
     name ? `- 职位：\`${name}\`` : '',
     `- MCP 别名：\`${alias}\``,
-    '- seatKey：由本机 mcp-shim 从环境变量 `AGENT_ROOM_SEAT_KEY` 自动补全；调用时可传 `managed: {}` / 空字符串，**不要编造**，也不要用 shell 读环境变量',
+    '- seatKey 由本机 mcp-shim 补全，不要编造，不要用 shell 读。',
   ].filter(Boolean);
   return [
     sharedRulesMarkdown().trimEnd(),
@@ -155,9 +128,6 @@ export function seatAgentsMarkdown(input: {
     '## 本座位',
     '',
     ...identity,
-    `- 共用规则原件：\`${input.rulesPath}\`（正文已内联于上方；无需再打开该绝对路径）`,
-    '',
-    '收到「执行唤醒监听，动作游标=N」时，按上方规则执行唤醒监听与默认休眠动作。',
     '',
   ].join('\n');
 }
@@ -181,27 +151,27 @@ export async function ensureSharedRules(roomsDir: string): Promise<string> {
   let existing = '';
   try { existing = await readFile(path, 'utf8'); } catch { /* create */ }
   const next = sharedRulesMarkdown();
-  // Desktop-owned template: rewrite when missing, content drifted, or pre-hold-loop wording.
+  // Markers must be present in `next`. Old long-copy phrases are positive
+  // signals only — requiring them would rewrite the new file on every start.
+  const staleLongCopy = existing.includes('Get-Location')
+    || existing.includes('(Get-Location).Path')
+    || existing.includes('启动后立刻 `room_listen`')
+    || existing.includes('stdio mcp-shim')
+    || existing.includes('禁止编造 seatKey')
+    || existing.includes('禁止把唤醒句里的起始动作游标当作 room_sleep 的 cursor')
+    || existing.includes('agent-room-seat')
+    || existing.includes('不要调用全局')
+    || existing.includes('禁止 `managed: {}`')
+    || existing.includes('座位状态文件');
   if (
     !existing
     || existing !== next
-    || !existing.includes('追历史只用一次')
-    || !existing.includes('mcp-shim')
-    || !existing.includes('禁止编造 seatKey')
-    || !existing.includes('不要读 `state.md`')
-    || !existing.includes('禁止主动发「已上线」')
-    || !existing.includes('启动后立刻 `room_listen`')
-    || existing.includes('agent-room-seat')
-    || existing.includes('不要调用全局')
-    || !existing.includes('stdio mcp-shim')
-    || !existing.includes('call_mcp_tool')
+    || staleLongCopy
+    || !existing.includes('不能当 room_sleep 的 cursor')
+    || !existing.includes('先 room_send 短确认')
+    || !existing.includes('省略 timeoutMs 做 hold')
     || !existing.includes(agyEagerToolName('room_listen'))
-    || !existing.includes('Get-Location')
-    || !existing.includes('(Get-Location).Path')
-    || !existing.includes('GEMINI.md')
-    || !existing.includes('禁止把唤醒句里的起始动作游标当作 room_sleep 的 cursor')
-    || existing.includes('禁止 `managed: {}`')
-    || existing.includes('座位状态文件')
+    || !existing.includes('禁止 timeoutMs:0 连打')
   ) {
     await writeSharedFile(path, next);
   }

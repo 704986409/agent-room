@@ -79,8 +79,8 @@ describe('agy seat MCP config', () => {
     const gemini = await readFile(join(seatDir, 'GEMINI.md'), 'utf8');
     expect(gemini).toContain('MCP 别名：`agent-room`');
     expect(gemini).toContain('mcp_agent-room_room_listen');
-    expect(gemini).toContain('stdio mcp-shim');
-    expect(gemini).toContain('call_mcp_tool');
+    expect(gemini).toContain('call_mcp_tool(ServerName=agent-room)');
+    expect(gemini).not.toContain('stdio mcp-shim');
     expect(gemini).not.toContain('MCP 别名：`room-main`');
     expect(gemini).not.toContain('agent-room-seat');
     expect(gemini).not.toContain('sk_secret');

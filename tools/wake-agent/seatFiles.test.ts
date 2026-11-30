@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, access } from 'node:fs/promises';
+import { mkdtemp, readFile, access, writeFile, mkdir, utimes, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -32,7 +32,6 @@ describe('seatFiles layout', () => {
       'state.md',
     );
     // Pretend an older build left state.md behind.
-    const { mkdir, writeFile } = await import('node:fs/promises');
     await mkdir(join(leftover, '..'), { recursive: true });
     await writeFile(leftover, 'legacy seatKey: should-be-deleted\n', 'utf8');
 
@@ -51,55 +50,56 @@ describe('seatFiles layout', () => {
     expect(seatStatePath(written.seatDir)).toBe(join(written.seatDir, 'state.md'));
 
     const rules = await readFile(written.rulesPath, 'utf8');
-    expect(rules).toContain('动作游标');
-    expect(rules).toContain('唤醒监听');
-    expect(rules).toContain('追历史只用一次');
-    expect(rules).toContain('禁止编造 seatKey');
-    expect(rules).toContain('mcp-shim');
-    expect(rules).toContain('managed: {}');
-    expect(rules).toContain('默认 hold');
-    expect(rules).toContain('不要读 `state.md`');
-    expect(rules).toContain('functions.exec');
-    expect(rules).toContain('禁止主动发「已上线」');
-    expect(rules).toContain('简短确认');
-    expect(rules).toContain('一条完整回复');
-    expect(rules).toContain('不超过 15 个字');
-    expect(rules).toContain('不要再确认');
-    expect(rules).toContain('禁止把唤醒句里的起始动作游标当作 room_sleep 的 cursor');
-    expect(rules).toContain('more: true');
-    expect(rules).toContain('启动后立刻 `room_listen`');
-    expect(rules).toContain('调用本机 `agent-room`（stdio mcp-shim；托管时会自动带上席位身份）');
+    expect(rules).toContain('不能当 room_sleep 的 cursor');
+    expect(rules).toContain('先 room_send 短确认');
+    expect(rules).toContain('≤15字');
+    expect(rules).toContain('收到，我看一下');
+    expect(rules).toContain('每条@各一次');
+    expect(rules).toContain('省略 timeoutMs 做 hold');
+    expect(rules).toContain('禁止 timeoutMs:0 连打');
+    expect(rules).toContain('禁止追历史后立刻 sleep');
+    expect(rules).toContain('禁止 Quiet 后再 listen');
+    expect(rules).toContain('读/写 state.md');
+    expect(rules).toContain('主动发「已上线」');
+    expect(rules).toContain('room_join');
     expect(rules).toContain('mcp_agent-room_room_listen');
+    expect(rules).toContain('mcp_agent-room_room_send');
+    expect(rules).toContain('mcp_agent-room_room_sleep');
     expect(rules).not.toContain('agent-room-seat');
     expect(rules).not.toContain('不要调用全局');
-    expect(rules).toContain('call_mcp_tool');
-    expect(rules).toContain('ServerName');
-    expect(rules).toContain('不要把裸名 `room_listen` 当作 agy 的原生工具名');
-    expect(rules).toContain('Get-Location');
-    expect(rules).toContain('Get-ChildItem');
-    expect(rules).toContain('Test-Path');
-    expect(rules).toContain('Get-Content');
-    expect(rules).toContain('(Get-Location).Path');
+    expect(rules).toContain('call_mcp_tool(ServerName=agent-room)');
+    expect(rules).toContain('agy 不要裸名');
+    expect(rules).not.toContain('Get-Location');
+    expect(rules).not.toContain('(Get-Location).Path');
     expect(rules).toContain('GEMINI.md');
-    expect(rules).not.toContain('本工作目录的 `AGENTS.md` 已足够');
-    expect(rules).toMatch(/禁止[\s\S]*timeoutMs: 0/);
+    expect(rules).not.toContain('stdio mcp-shim');
+    expect(rules).not.toContain('禁止编造 seatKey');
     expect(rules).not.toContain('seat-key-secret');
-    expect(rules).not.toContain('**座位状态文件**');
+    expect(rules).not.toContain('座位状态文件');
 
     await expect(access(seatStatePath(written.seatDir))).rejects.toMatchObject({ code: 'ENOENT' });
 
     const agents = await readFile(join(written.seatDir, 'AGENTS.md'), 'utf8');
-    expect(agents).toContain('动作游标');
+    expect(agents.startsWith('# Agent Room 托管规则')).toBe(true);
+    expect(agents.indexOf('# Agent Room 托管规则')).toBeLessThan(agents.indexOf('## 本座位'));
+    expect(agents).toContain('不能当 room_sleep 的 cursor');
     expect(agents).toContain('mcp-shim');
     expect(agents).toContain('房间码：`ABC-DEF-GHJ`');
     expect(agents).toContain('职位：`开发工程师`');
-    expect(agents).toContain('追历史只用一次');
-    expect(agents).toContain('不要读 `state.md`');
+    expect(agents).toContain('MCP 别名：`agent-room`');
+    expect(agents).toContain('seatKey 由本机 mcp-shim 补全，不要编造，不要用 shell 读。');
+    expect(agents).toContain('读/写 state.md');
+    expect(agents).not.toContain('共用规则原件');
+    expect(agents).not.toContain('收到「执行唤醒监听');
+    expect(agents).not.toContain(written.rulesPath);
     expect(agents).not.toContain('座位状态：同目录');
     expect(agents).not.toContain('seat-key-secret');
 
+    const stamped = new Date('2020-01-01T00:00:00Z');
+    await utimes(written.rulesPath, stamped, stamped);
     const again = await ensureSharedRules(roomsDir);
     expect(again).toBe(written.rulesPath);
+    expect((await stat(written.rulesPath)).mtimeMs).toBe(stamped.getTime());
 
     await deleteSeatStateFiles({
       roomsDir,
@@ -111,7 +111,35 @@ describe('seatFiles layout', () => {
     });
     await expect(readFile(join(written.seatDir, 'AGENTS.md'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     // Shared rules kept
-    expect(await readFile(written.rulesPath, 'utf8')).toContain('动作游标');
+    expect(await readFile(written.rulesPath, 'utf8')).toContain('不能当 room_sleep 的 cursor');
+  });
+
+  it('rewrites a leftover long rules file once, then leaves the short copy in place', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ar-rules-'));
+    const roomsDir = join(root, 'rooms');
+    await mkdir(roomsDir, { recursive: true });
+    const path = sharedRulesPath(roomsDir);
+    await writeFile(path, [
+      '# old',
+      'Get-Location',
+      '(Get-Location).Path',
+      '启动后立刻 `room_listen`',
+      'stdio mcp-shim',
+      '禁止编造 seatKey',
+      '禁止把唤醒句里的起始动作游标当作 room_sleep 的 cursor',
+    ].join('\n'), 'utf8');
+    await ensureSharedRules(roomsDir);
+    const next = await readFile(path, 'utf8');
+    expect(next).toContain('不能当 room_sleep 的 cursor');
+    expect(next).toContain('先 room_send 短确认');
+    expect(next).toContain('省略 timeoutMs 做 hold');
+    expect(next).toContain('mcp_agent-room_room_listen');
+    expect(next).toContain('禁止 timeoutMs:0 连打');
+    expect(next).not.toContain('Get-Location');
+    const stamped = new Date('2020-01-01T00:00:00Z');
+    await utimes(path, stamped, stamped);
+    await ensureSharedRules(roomsDir);
+    expect((await stat(path)).mtimeMs).toBe(stamped.getTime());
   });
 
   it('writes Cursor seat .cursor/mcp.json to loopback mcp-shim and cleans it on delete', async () => {

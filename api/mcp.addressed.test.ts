@@ -164,6 +164,7 @@ describe('addressedYou', () => {
     expect(res.addressedYou).toBe(true);
     expect(res.hint).toContain('Reply now with room_send, then call room_listen again with since=1. Do not end your turn.');
     expect(res.hint).not.toContain('Managed seat:');
+    expect(res.hint).not.toContain('若这条@还没确认');
     expect(res.nextAction).toMatchObject({
       required: true,
       tool: 'room_send',
@@ -173,6 +174,7 @@ describe('addressedYou', () => {
       'Reply now with room_send, then call room_listen again with since=1. Do not end your turn.',
     );
     expect(res.nextAction.instruction).not.toContain('Managed seat:');
+    expect(res.nextAction.instruction).not.toContain('若这条@还没确认');
     expect(res.nextAction.afterReply).toMatchObject({ tool: 'room_listen', arguments: { since: 1 } });
   });
 
@@ -181,8 +183,10 @@ describe('addressedYou', () => {
     const res = await listen({ timeoutMs: 0 });
     expect(res.hint).toContain('Reply now with room_send, then call room_listen again with since=1. Do not end your turn.');
     expect(res.hint).not.toContain('Managed seat:');
+    expect(res.hint).not.toContain('若这条@还没确认');
     expect(res.nextAction.tool).toBe('room_send');
     expect(res.nextAction.instruction).not.toContain('Managed seat:');
+    expect(res.nextAction.instruction).not.toContain('若这条@还没确认');
   });
 
   it('tells a managed seat to ack once, then reply once, and leaves other clients unchanged', async () => {
@@ -190,17 +194,16 @@ describe('addressedYou', () => {
     const managed = await listen({ timeoutMs: 1000, managed: { seatKey: 'seat-key-fixed' } });
     expect(managed.addressedYou).toBe(true);
     expect(managed.hint).toContain('Reply now with room_send, then call room_listen again with since=1. Do not end your turn.');
-    expect(managed.hint).toContain('Managed seat: if you have not already sent a short ack for this @');
-    expect(managed.hint).toContain('<=15 chars');
-    expect(managed.hint).toContain('收到，我看一下');
-    expect(managed.hint).toContain('Never send a second ack or a second full reply for the same @.');
-    expect(managed.nextAction.instruction).toContain('Managed seat:');
-    expect(managed.nextAction.instruction).toContain('收到，我看一下');
+    expect(managed.hint).toContain('若这条@还没确认：先短确认再完整回复，各一次。');
+    expect(managed.hint).not.toContain('Managed seat:');
+    expect(managed.nextAction.instruction).toContain('若这条@还没确认：先短确认再完整回复，各一次。');
+    expect(managed.nextAction.instruction).not.toContain('Managed seat:');
     const catchUp = await listen({ timeoutMs: 0, managed: { seatKey: 'seat-key-fixed' } });
-    expect(catchUp.hint).toContain('Managed seat:');
-    expect(catchUp.nextAction.instruction).toContain('Never send a second ack');
+    expect(catchUp.hint).toContain('若这条@还没确认：先短确认再完整回复，各一次。');
+    expect(catchUp.nextAction.instruction).toContain('先短确认再完整回复，各一次。');
     const plain = await listen({ timeoutMs: 1000 });
     expect(plain.hint).not.toContain('Managed seat:');
+    expect(plain.hint).not.toContain('若这条@还没确认');
     expect(plain.nextAction.instruction).toBe(
       'Reply now with room_send, then call room_listen again with since=1. Do not end your turn.',
     );
