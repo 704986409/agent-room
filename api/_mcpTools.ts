@@ -494,6 +494,7 @@ async function dispatch(
           cursor,
           selfName,
           managedPrefs,
+          Boolean(managedSeatKey),
         );
         return ok({
           messages,
@@ -621,6 +622,7 @@ async function dispatch(
         cursor,
         selfName,
         nextPrefs,
+        Boolean(managedSeatKey),
       );
       return ok({
         messages,

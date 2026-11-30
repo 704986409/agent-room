@@ -61,6 +61,10 @@ describe('seatFiles layout', () => {
     expect(rules).toContain('不要读 `state.md`');
     expect(rules).toContain('functions.exec');
     expect(rules).toContain('禁止主动发「已上线」');
+    expect(rules).toContain('简短确认');
+    expect(rules).toContain('一条完整回复');
+    expect(rules).toContain('不超过 15 个字');
+    expect(rules).toContain('不要再确认');
     expect(rules).toContain('禁止把唤醒句里的起始动作游标当作 room_sleep 的 cursor');
     expect(rules).toContain('more: true');
     expect(rules).toContain('启动后立刻 `room_listen`');

@@ -29,6 +29,9 @@ function agyCallLines(server: string, kind: 'first' | 'wake', wake?: { readFrom:
     ? `房间码、职位、动作游标已在本提示中给出。启动后立刻调用监听。`
     : `房间码、职位、动作游标已在本提示中给出。立刻调用监听。`;
   const clause = kind === 'wake' && wake ? wakeTriggerClause(wake.readFrom, wake.triggers) : '';
+  // Triggers already carry the two-stage tail inside the clause. Without them
+  // (older servers) the inject line stays the short cursor sentence, so say it here.
+  const twoStage = kind === 'wake' && wake && !clause ? twoStageReply(wake.readFrom) : '';
   return [
     `调用本机 ${server}（stdio mcp-shim；托管时会自动带上席位身份）。`,
     `${lead}优先：若已有原生工具 ${listen}（以及 ${sleep}、${send}），直接调用，参数与 room_listen 相同：code/name 用上面的值，since=动作游标；managed 传 {} 或 seatKey 空串，由 mcp-shim 补全 seatKey。room_sleep / room_send 用同样的参数形状。不要把裸名 room_listen 当作原生工具名。`,
@@ -37,6 +40,7 @@ function agyCallLines(server: string, kind: 'first' | 'wake', wake?: { readFrom:
       ? 'room_sleep 的 cursor 必须是最近一次 room_listen 返回的 cursor。不要读 state.md。'
       : '',
     clause,
+    twoStage,
   ].filter(Boolean);
 }
 
@@ -86,8 +90,13 @@ export function normalizeWakeTriggers(triggers: readonly WakeTriggerInput[] | un
   return out;
 }
 
+/** Ack, then one full reply. No short-question exception — one shape every time. */
+function twoStageReply(readFrom: number): string {
+  return `先立刻 room_send 一句简短确认（不超过 15 个字，例如「收到，我看一下」，不要在确认里回答问题内容）；然后调用 room_listen since=${readFrom} 完成确认并追读上下文；再处理工作，处理完 room_send 一条完整回复。对这条 @ 只发这一条确认和一条完整回复；room_listen 返回里这条 @ 不要再确认一次。`;
+}
+
 function replyTail(readFrom: number): string {
-  return `可以先直接 room_send 回复它；随后必须调用 room_listen since=${readFrom} 完成确认并追读上下文，room_listen 返回里你已回复过的这条 @ 不要再重复回复。`;
+  return twoStageReply(readFrom);
 }
 
 /** Single-line inject. since is readFrom — a later cursor would skip the ack. */
@@ -202,7 +211,9 @@ export function wakePrompt(input: {
       ? agyCallLines(input.mcpServer.trim(), 'wake', { readFrom: input.readFrom, triggers: input.triggers })
       : [
         '房间码、职位、动作游标已在本提示中给出。立刻调用 room_listen（managed 传 {} 或空 seatKey，由 mcp-shim 补全）。room_sleep 的 cursor 必须是最近一次 room_listen 返回的 cursor。不要读 state.md。',
-        clause,
+        // Clause already ends with the two-stage tail. Without triggers the
+        // inject line is only the cursor sentence, so say the tail here once.
+        clause || twoStageReply(input.readFrom),
       ].filter(Boolean);
     const lines = [
       `你是房间 ${input.code} 的座位 ${input.name}。`,

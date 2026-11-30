@@ -12,6 +12,7 @@ import { RedisWakeStore } from './_wakeRedis.js';
 import { managedWakeFacts } from './_agentWake.js';
 import { clearSeatWaking, markSeatWaking } from './_roomWaking.js';
 import { wakeTriggersFromSnapshot } from './_wakeTriggerText.js';
+import { notifyWakeDevice, waitForWakeNotify, wakeGeneration } from './_wakeNotify.js';
 
 /** Short-poll hint. Long-poll responses send 0 so an idle daemon re-enters immediately. */
 const WAKE_POLL_MS = 2_000;
@@ -177,6 +178,9 @@ export class WakeService {
     let attempt = 0;
     for (;;) {
       attempt += 1;
+      // Recorded before pollOnce so a notify that lands during the read is
+      // still seen (generation moved → waitForWakeNotify resolves immediately).
+      const gen = wakeGeneration(deviceId);
       try {
         const body = await this.pollOnce(deviceId) as {
           seats: Array<{ pending?: unknown[]; inFlight?: unknown[]; failed?: unknown[]; status?: string }>;
@@ -200,7 +204,10 @@ export class WakeService {
           };
         }
         const sleepFor = Math.min(1_000, Math.max(50, remaining));
-        await new Promise<void>(resolve => setTimeout(resolve, sleepFor));
+        // Same-process push when a committed @ calls notifyWakeDevice. The 1s
+        // cap stays: missed signals, and multi-process hosts (Vercel) that do
+        // not share this memory, still recheck via pollOnce.
+        await waitForWakeNotify(deviceId, gen, sleepFor);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`[wake] long-poll error deviceId=${deviceId} attempt=${attempt} reason=${reason}`);
@@ -533,12 +540,20 @@ export async function generateForCommittedMessage(client: CommandClient, code: s
   const seatIds = await listManagedSeatIds(client, room.roomInstanceId);
   if (!seatIds.length) return;
   const seats: ManagedSeat[] = [];
+  const deviceIds = new Set<string>();
   for (const seatId of seatIds) {
     const binding = await readBinding(client, seatId);
     if (!binding || binding.status === 'revoked' || binding.roomInstanceId !== room.roomInstanceId) continue;
     const name = room.participants.find(p => p.seatId === seatId)?.name ?? binding.name;
     seats.push({ roomInstanceId: room.roomInstanceId, seatId, name, facts: managedWakeFacts(room, name) });
+    if (binding.deviceId) deviceIds.add(binding.deviceId);
   }
   if (!seats.length) return;
   await new RedisWakeStore(client).generate(seats, index, message, now, roomExpiresAt(room));
+  // Only after generate succeeds, and only when a managed seat was included.
+  // One signal per device. Sync and swallowed: notify must not fail the write.
+  // Other processes never observe this; their polls keep the 1s recheck.
+  for (const deviceId of deviceIds) {
+    try { notifyWakeDevice(deviceId); } catch { /* in-process best-effort */ }
+  }
 }

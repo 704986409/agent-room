@@ -140,6 +140,11 @@ export const nextListenAction = (
 export const replyNowHint = (cursor: number): string =>
   `Reply now with room_send, then call room_listen again with since=${cursor}. Do not end your turn.`;
 
+/** Extra sentence for a hosted seat whose hold returned the @ directly.
+ *  The daemon does not send the ack; the model does, and only once. */
+export const managedAckHint =
+  'Managed seat: if you have not already sent a short ack for this @, first room_send one short ack (<=15 chars, e.g. 收到，我看一下), then do the work and room_send the full reply once. Never send a second ack or a second full reply for the same @.';
+
 export function replyThenListenAction(
   code: string,
   cursor: number,
@@ -182,12 +187,17 @@ export function applyAddressedReply<T>(
   cursor: number,
   name: string | undefined,
   prefs: ListenPrefs = {},
+  /** Hosted seat. Default follows prefs.managed so catch-up keeps working.
+   *  Hold passes this explicitly: its echoed listen prefs do not carry seatKey. */
+  managedAck = Boolean(prefs.managed?.seatKey),
 ): { nextAction: T | ReturnType<typeof replyThenListenAction> | undefined; hint: string } {
   if (!nextAction || !addressed || mustWork) return { nextAction, hint };
   const line = replyNowHint(cursor);
+  const spoken = managedAck ? `${line} ${managedAckHint}` : line;
+  const action = replyThenListenAction(code, cursor, name, prefs);
   return {
-    nextAction: replyThenListenAction(code, cursor, name, prefs),
-    hint: hint.includes(line) ? hint : (hint ? `${line} ${hint}` : line),
+    nextAction: spoken === line ? action : { ...action, instruction: spoken },
+    hint: hint.includes(spoken) ? hint : (hint ? `${spoken} ${hint}` : spoken),
   };
 }
 
