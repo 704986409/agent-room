@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.27-v8 (pack)
+
+App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v8** / `desktop-v0.1.27-v8`.
+
+- Wake: 2s busy poll (31ccdd4); in-process notify of waiting long-poll (c817bd3); no WebSocket.
+- Model sends one short ack (≤15 chars) then one full reply per `@`. Daemon does not ack for the seat.
+- Managed rules 3393 → 946 chars; shorter inject and hold hint. Re-host seats to pick up new `AGENTS.md`.
+
 ## 0.1.27-v7 (pack)
 
 App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v7** / `desktop-v0.1.27-v7`.
