@@ -54,12 +54,20 @@ function parseFixture(name: string): ReplayEvent[] {
   return events;
 }
 
+interface Sample {
+  ms: number;
+  state: CliScreenState;
+  detail?: string;
+  marker?: string;
+}
+
 async function replay(name: string, adapterId: string, cols: number, rows: number) {
   const term = tracker(adapterId, cols, rows);
-  const samples: Array<{ ms: number; state: CliScreenState }> = [];
+  const samples: Sample[] = [];
   let due: number | null = null;
   const note = (ms: number) => {
-    samples.push({ ms, state: term.snapshot().state });
+    const snap = term.snapshot();
+    samples.push({ ms, state: snap.state, detail: snap.detail, marker: snap.marker?.id });
   };
   for (const ev of parseFixture(name)) {
     if (due !== null && ev.ms >= due) {
@@ -192,6 +200,7 @@ describe('synthetic screens', () => {
     const term = tracker('cursor-agent', 100, 30);
     await show(term, 'Choose a sign-in method\r\nSign in with your Cursor account\r\nWaiting for approval…\r\n');
     expect(term.snapshot().state).toBe('starting');
+    expect(term.snapshot().detail).toBe('login');
     await show(term, '\x1b[2J\x1b[H  → Plan, search, build anything\r\n');
     expect(term.snapshot().state).toBe('idle');
     await show(term, '\x1b[2J\x1b[H  ⠘⠣ Working\r\n  → Add a follow-up      ctrl+c to stop\r\n');
@@ -214,6 +223,8 @@ describe('synthetic screens', () => {
     const term = tracker('agy', 100, 30);
     await show(term, 'Do you trust the contents of this project?\r\nAccessing workspace:\r\n');
     expect(term.snapshot().state).toBe('starting');
+    expect(term.snapshot().detail).toBe('workspace_trust');
+    expect(term.snapshot().marker?.id).toBe('agy-starting-trust');
     await show(term, '\x1b[2J\x1b[H? for shortcuts          auto · Gemini 4 Neon · high\r\n');
     expect(term.snapshot().state).toBe('idle');
     const menu = '↑/↓ Navigate · enter Select · tab Complete\r\nesc to cancel\r\n? for shortcuts\r\n';
@@ -258,33 +269,199 @@ describe('synthetic screens', () => {
     await show(logged, 'Ask Codex to do anything\r\n');
     expect(lines).toHaveLength(1);
   });
+
+  it('reads Codex lifecycle from OSC 7501 and does not infer turn_done on that path', async () => {
+    expect(CLI_SCREEN_RULES.codex?.lifecycleOsc).toBe(true);
+    expect(CLI_SCREEN_RULES['cursor-agent']?.lifecycleOsc).toBeUndefined();
+    expect(CLI_SCREEN_RULES.agy?.lifecycleOsc).toBeUndefined();
+
+    const split = tracker('codex', 80, 24);
+    await split.feed('\x1b]7501;state=wor');
+    split.flush();
+    expect(split.snapshot().state).toBe('starting');
+    await show(split, 'king:app=codex\x1b\\');
+    expect(split.snapshot()).toMatchObject({ state: 'working', marker: { id: 'codex-osc-working' } });
+
+    const bel = tracker('codex', 80, 24);
+    await show(bel, '\x1b]7501;state=idle\x07');
+    expect(bel.snapshot().state).toBe('idle');
+
+    const blocked = tracker('codex', 80, 24);
+    await show(blocked, '\x1b]7501;state=blocked;kind=permission\x1b\\');
+    expect(blocked.snapshot()).toMatchObject({
+      state: 'awaiting_approval',
+      detail: 'permission',
+      marker: { id: 'codex-osc-blocked:kind=permission' },
+    });
+
+    const startup = tracker('codex', 80, 24);
+    await show(startup, '\x1b]7501;state=working:app=codex\x1b\\');
+    expect(startup.snapshot().state).toBe('working');
+    await show(startup, '\x1b]7501;state=idle:app=codex\x1b\\');
+    expect(startup.snapshot().state).toBe('idle');
+
+    const done = tracker('codex', 80, 24);
+    await show(done, '\x1b]7501;state=working\x1b\\');
+    await show(done, '\x1b]7501;state=done:app=codex\x1b\\Worked for 12s\r\n');
+    expect(done.snapshot().state).toBe('turn_done');
+    expect(done.snapshot().marker?.id).toBe('codex-osc-done');
+    expect(done.snapshot().marker?.text).toContain('Worked for 12s');
+    await show(done, '\x1b]7501;state=idle:app=codex\x1b\\');
+    expect(done.snapshot().state).toBe('turn_done');
+
+    const clear = tracker('codex', 80, 24);
+    await show(clear, '\x1b]7501;state=idle\x1b\\');
+    await show(clear, '\x1b]7501;state=clear\x1b\\Ask Codex to do anything\r\n');
+    expect(clear.snapshot().state).toBe('idle');
+  });
+
+  it('still classifies Codex from the screen when the build emits no OSC 7501', async () => {
+    const term = tracker('codex', 80, 24);
+    await show(term, 'Ask Codex to do anything\r\n? for shortcuts\r\n');
+    expect(term.snapshot()).toMatchObject({ state: 'idle', marker: { id: 'codex-idle-ask' } });
+    await show(term, '\x1b[2J\x1b[HWorking (3s • esc to interrupt)\r\n');
+    expect(term.snapshot()).toMatchObject({ state: 'working', marker: { id: 'codex-working' } });
+    await show(term, '\x1b[2J\x1b[HAsk Codex to do anything\r\n');
+    expect(term.snapshot().state).toBe('turn_done');
+  });
+
+  it('lets a visible Codex approval win over an OSC working state', async () => {
+    const term = tracker('codex', 80, 24);
+    await show(term, '\x1b]7501;state=working:app=codex\x1b\\');
+    expect(term.snapshot().state).toBe('working');
+    await show(term, 'Allow Codex to use Google Chrome?\r\nenter to submit | esc to cancel\r\n');
+    expect(term.snapshot().state).toBe('awaiting_approval');
+    expect(term.snapshot().detail).toBe('permission');
+  });
+
+  it('ignores OSC 7501 queries and does not let agy treat them as lifecycle', async () => {
+    const codex = tracker('codex', 80, 24);
+    await show(codex, '\x1b]7501;?\x1b\\');
+    await show(codex, 'Ask Codex to do anything\r\n');
+    expect(codex.snapshot().state).toBe('idle');
+
+    const agy = tracker('agy', 100, 30);
+    await show(agy, '\x1b]7501;?\x07\x1b]7501;state=working:app=codex\x1b\\');
+    expect(agy.snapshot().state).toBe('starting');
+  });
+
+  it('names trust, login, and update screens without leaving starting', async () => {
+    const cursor = tracker('cursor-agent', 100, 30);
+    await show(cursor, 'Workspace Trust Required\r\nTrusting workspace\r\n');
+    expect(cursor.snapshot()).toMatchObject({
+      state: 'starting',
+      detail: 'workspace_trust',
+      marker: { id: 'cursor-starting-trust' },
+    });
+    expect(formatSeatStateLog('seat-1', cursor.snapshot(), 'starting')).toContain(' detail=workspace_trust ');
+
+    const agy = tracker('agy', 100, 30);
+    await show(agy, 'Do you trust the contents of this project?\r\n');
+    expect(agy.snapshot()).toMatchObject({ state: 'starting', detail: 'workspace_trust', marker: { id: 'agy-starting-trust' } });
+
+    const codex = tracker('codex', 80, 24);
+    await show(codex, 'Folder access\r\nTrust this folder?\r\n› 1. Trust and continue\r\nenter continue · esc back\r\n');
+    expect(codex.snapshot()).toMatchObject({
+      state: 'starting',
+      detail: 'workspace_trust',
+      marker: { id: 'codex-starting-trust' },
+    });
+    await show(codex, '\x1b[2J\x1b[HUpdate available\r\nUpdate now\r\nenter continue · esc skip\r\n');
+    expect(codex.snapshot()).toMatchObject({ state: 'starting', detail: 'update_prompt', marker: { id: 'codex-starting-update' } });
+  });
+
+  it('does not let a stale Cursor approval history line hide a working spinner', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, [
+      '  $ hostname Waiting for approval...',
+      '  ⠘⠣ Working',
+      '  → Add a follow-up                                      ctrl+c to stop',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({ state: 'working', marker: { id: 'cursor-working' } });
+  });
+
+  it('does not subscribe to terminal.onData, so query replies are not written to a PTY', async () => {
+    const { Terminal } = (await import('@xterm/headless')).default;
+    const proto = Terminal.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'onData');
+    expect(typeof desc?.get).toBe('function');
+    let subscriptions = 0;
+    Object.defineProperty(proto, 'onData', {
+      configurable: true,
+      get() {
+        const register = desc!.get!.call(this) as (listener: (data: string) => void) => void;
+        return (listener: (data: string) => void) => {
+          subscriptions += 1;
+          return register(listener);
+        };
+      },
+    });
+    try {
+      const raw = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
+      const replies: string[] = [];
+      raw.onData(data => replies.push(data));
+      await new Promise<void>(resolve => raw.write('\x1b[c\x1b]11;?\x07', () => resolve()));
+      expect(replies.join('')).not.toBe('');
+
+      subscriptions = 0;
+      const term = tracker('codex', 80, 24);
+      await show(term, '\x1b[c');
+      await show(term, '\x1b]11;?\x07');
+      await show(term, '\x1b]7501;?\x1b\\');
+      expect(subscriptions).toBe(0);
+      expect(term.snapshot().state).toBe('starting');
+    } finally {
+      Object.defineProperty(proto, 'onData', desc!);
+    }
+  });
 });
 
 describe('fixture replays', () => {
-  it('follows the codex ConPTY timeline (120x40; the recording addresses row 40)', async () => {
-    const { samples, seq } = await replay('codex-conpty-m001.stream.log', 'codex', 120, 40);
-    const expected: CliScreenState[] = [
-      'starting', 'idle', 'working', 'turn_done', 'working', 'turn_done',
-      'working', 'turn_done', 'working', 'awaiting_approval', 'working', 'turn_done', 'exited',
+  it('follows the codex ConPTY OSC 7501 timeline exactly (120x40)', async () => {
+    const { samples, term } = await replay('codex-conpty-m001.stream.log', 'codex', 120, 40);
+    const changes = transitions(samples);
+    const expected: Array<[CliScreenState, string]> = [
+      ['idle', '05:59:29.387'],
+      ['working', '06:01:48.164'],
+      ['turn_done', '06:02:01.032'],
+      ['working', '06:02:46.953'],
+      ['turn_done', '06:02:56.699'],
+      ['working', '06:03:34.185'],
+      ['turn_done', '06:03:44.458'],
+      ['working', '06:04:09.917'],
+      ['awaiting_approval', '06:04:47.501'],
+      ['working', '06:05:40.278'],
+      ['turn_done', '06:05:50.762'],
+      ['exited', '06:07:11.300'],
     ];
-    expect(isSubsequence(seq, expected)).toBe(true);
-    const at = (clock: string) => Date.parse(`2026-12-03T${clock}+09:00`);
-    expect(near(samples, at('05:59:27'), 'idle')).toBe(true);
-    expect(near(samples, at('06:01:48'), 'working')).toBe(true);
-    expect(near(samples, at('06:01:59'), 'turn_done')).toBe(true);
-    expect(near(samples, at('06:02:47'), 'working')).toBe(true);
-    expect(near(samples, at('06:02:55'), 'turn_done')).toBe(true);
-    expect(near(samples, at('06:03:34'), 'working')).toBe(true);
-    expect(near(samples, at('06:03:44'), 'turn_done')).toBe(true);
-    expect(near(samples, at('06:04:10'), 'working')).toBe(true);
-    expect(near(samples, at('06:04:47.500'), 'awaiting_approval')).toBe(true);
-    // Chunks are sparse on the approval screen; the state must still be approval
-    // until the next evaluation, with no timer flipping it.
-    expect(stateAt(samples, at('06:05:00'))).toBe('awaiting_approval');
-    expect(stateAt(samples, at('06:05:30'))).toBe('awaiting_approval');
-    expect(near(samples, at('06:05:40'), 'working')).toBe(true);
-    expect(near(samples, at('06:05:50'), 'turn_done')).toBe(true);
-    expect(near(samples, at('06:07:11'), 'exited')).toBe(true);
+    // Before the first OSC 7501 the screen is the fallback: a composer flash,
+    // the update prompt, the composer again, then startup working→idle.
+    // From that idle onward the list is only the OSC transitions.
+    expect(changes.map(change => change.state), changes.map(fmtChange).join(' → ')).toEqual([
+      'starting', 'idle', 'starting', 'idle', 'working',
+      ...expected.map(([state]) => state),
+    ]);
+    const anchor = changes.findIndex(change =>
+      change.state === 'idle' && Math.abs(change.ms - jst('05:59:29.387')) <= 300);
+    expect(anchor, changes.map(fmtChange).join(' → ')).toBe(5);
+    const tail = changes.slice(anchor);
+    expect(tail.map(change => change.state)).toEqual(expected.map(([state]) => state));
+    expected.forEach(([, clock], index) => {
+      expect(Math.abs(tail[index]!.ms - jst(clock)), `${tail[index]!.state} ${clock}`).toBeLessThanOrEqual(300);
+    });
+    expect(term.snapshot()).toMatchObject({
+      state: 'exited',
+      exitCode: 0,
+      marker: { text: expect.stringContaining('Worked for 1m 40s') },
+    });
+  }, 20_000);
+
+  it('follows the cursor trust dialog into a turn and exit 0', async () => {
+    const { samples, term } = await replay('cursor1-trust-linux.stream.log', 'cursor-agent', 100, 30);
+    const first = samples.find(sample => sample.marker === 'cursor-starting-trust') ?? samples[0];
+    expect(first).toMatchObject({ state: 'starting', detail: 'workspace_trust', marker: 'cursor-starting-trust' });
+    expect(samples.some(sample => sample.state === 'working')).toBe(true);
+    expect(term.snapshot()).toMatchObject({ state: 'exited', exitCode: 0 });
   }, 20_000);
 
   it('follows cursor4: idle, work, approval, work, exit 0', async () => {
@@ -296,7 +473,12 @@ describe('fixture replays', () => {
 
   it('keeps cursor3 on approval through the follow-up prompt, then exits 0', async () => {
     const { seq, term } = await replay('cursor3-linux.stream.log', 'cursor-agent', 100, 30);
-    expect(collapsed(seq)).toEqual(['starting', 'idle', 'working', 'awaiting_approval', 'exited']);
+    // Typing `/exit` redraws the composer while the old "Waiting for approval..."
+    // history line is still on screen. That line is not a live prompt, so the
+    // frame is the idle composer (turn_done) until "Tell the agent..." returns.
+    expect(collapsed(seq)).toEqual([
+      'starting', 'idle', 'working', 'awaiting_approval', 'turn_done', 'awaiting_approval', 'exited',
+    ]);
     expect(term.snapshot().exitCode).toBe(0);
     expect(term.snapshot().marker?.text).toMatch(/Tell the agent what to do instead/);
   }, 20_000);
@@ -314,24 +496,19 @@ describe('fixture replays', () => {
   }, 20_000);
 });
 
-function stateAt(samples: Array<{ ms: number; state: CliScreenState }>, ms: number): CliScreenState {
-  let state: CliScreenState = 'starting';
+function jst(clock: string): number {
+  return Date.parse(`2026-12-03T${clock}+09:00`);
+}
+
+function transitions(samples: Sample[]): Sample[] {
+  const out: Sample[] = [];
   for (const sample of samples) {
-    if (sample.ms > ms) break;
-    state = sample.state;
+    if (out.length === 0 || out[out.length - 1]!.state !== sample.state) out.push(sample);
   }
-  return state;
+  return out;
 }
 
-function near(samples: Array<{ ms: number; state: CliScreenState }>, ms: number, state: CliScreenState): boolean {
-  return samples.some(sample => Math.abs(sample.ms - ms) <= 1000 && sample.state === state);
-}
-
-function isSubsequence(seq: CliScreenState[], expected: CliScreenState[]): boolean {
-  let index = 0;
-  for (const state of seq) {
-    if (state === expected[index]) index += 1;
-    if (index === expected.length) return true;
-  }
-  return false;
+function fmtChange(sample: Sample): string {
+  const clock = new Date(sample.ms + 9 * 3600 * 1000).toISOString().slice(11, 23);
+  return `${sample.state}@${clock}`;
 }

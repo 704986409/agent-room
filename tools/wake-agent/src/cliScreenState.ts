@@ -28,12 +28,24 @@ export interface ScreenRule {
   /** OSC 0/2 window title. */
   title?: RegExp;
   verified: 'linux' | 'windows' | 'both' | 'unverified';
+  /**
+   * Why this screen is showing, when the state alone is not enough
+   * (`workspace_trust`, `login`, `update_prompt`, `permission`, …).
+   */
+  detail?: string;
 }
 
 export interface AdapterRules {
   rules: readonly ScreenRule[];
   /** Optional turn-completion line folded into the turn_done marker. */
   completion?: RegExp;
+  /**
+   * This CLI reports its own lifecycle on OSC 7501 (`state=working`, …).
+   * Once any such state arrives it is authoritative. Adapters that only
+   * probe with `7501;?` must leave this unset so the tracker does not
+   * answer the query.
+   */
+  lifecycleOsc?: boolean;
 }
 
 const EVAL_ORDER: readonly ScreenRuleState[] = ['awaiting_approval', 'working', 'starting', 'idle'];
@@ -50,35 +62,41 @@ const MARKER_TEXT_MAX = 80;
 export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
   codex: {
     completion: /Worked for (?:\d+m )?\d+s/,
+    lifecycleOsc: true,
     rules: [
       {
         id: 'codex-approval-title',
         state: 'awaiting_approval',
         title: /\[\s*!\s*\]\s*Action Required/i,
+        detail: 'permission',
         verified: 'windows',
       },
       {
         id: 'codex-approval-submit',
         state: 'awaiting_approval',
         any: [/enter to submit \| esc to cancel/i],
+        detail: 'permission',
         verified: 'windows',
       },
       {
         id: 'codex-approval-allow',
         state: 'awaiting_approval',
         any: [/Allow Codex to /i],
+        detail: 'permission',
         verified: 'windows',
       },
       {
         id: 'codex-approval-command',
         state: 'awaiting_approval',
         any: [/Would you like to run the following command\?/i],
+        detail: 'permission',
         verified: 'unverified',
       },
       {
         id: 'codex-approval-confirm',
         state: 'awaiting_approval',
         any: [/Press enter to confirm or esc to cancel/i],
+        detail: 'permission',
         verified: 'unverified',
       },
       {
@@ -96,9 +114,17 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         verified: 'windows',
       },
       {
+        id: 'codex-starting-trust',
+        state: 'starting',
+        any: [/Trust this folder\?/],
+        detail: 'workspace_trust',
+        verified: 'linux',
+      },
+      {
         id: 'codex-starting-update',
         state: 'starting',
-        any: [/Update now/, /enter continue · esc skip/],
+        any: [/Update available/, /Update now/, /enter continue · esc skip/],
+        detail: 'update_prompt',
         verified: 'windows',
       },
       {
@@ -130,13 +156,7 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         state: 'awaiting_approval',
         any: [/Run this command\?/, /Not in allowlist/, /Tell the agent what to do instead/],
         none: [/Sign in with your Cursor account/i, /Choose a sign-in method/],
-        verified: 'linux',
-      },
-      {
-        id: 'cursor-approval-waiting',
-        state: 'awaiting_approval',
-        any: [/Waiting for approval/i],
-        none: [/Sign in with your Cursor account/i, /Choose a sign-in method/, /Workspace Trust Required/],
+        detail: 'permission',
         verified: 'linux',
       },
       {
@@ -150,12 +170,14 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'cursor-starting-trust',
         state: 'starting',
         any: [/Workspace Trust Required/, /Trusting workspace/],
+        detail: 'workspace_trust',
         verified: 'linux',
       },
       {
         id: 'cursor-starting-login',
         state: 'starting',
         any: [/Choose a sign-in method/, /Sign in with your Cursor account/i],
+        detail: 'login',
         verified: 'linux',
       },
       {
@@ -189,18 +211,21 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'agy-approval-permission',
         state: 'awaiting_approval',
         any: [/Requesting permission for:/],
+        detail: 'permission',
         verified: 'linux',
       },
       {
         id: 'agy-approval-command',
         state: 'awaiting_approval',
         all: [/Run this command\?/, /1\. Yes/],
+        detail: 'permission',
         verified: 'linux',
       },
       {
         id: 'agy-approval-numbered',
         state: 'awaiting_approval',
         all: [/1\. Yes/, /No, cancel/],
+        detail: 'permission',
         verified: 'unverified',
       },
       {
@@ -215,6 +240,7 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'agy-starting-trust',
         state: 'starting',
         any: [/Do you trust the contents of this project\?/, /Accessing workspace:/],
+        detail: 'workspace_trust',
         verified: 'linux',
       },
       {
@@ -254,6 +280,8 @@ export interface ScreenSnapshot {
   adapterId: string;
   /** Prior reported state. Set when the screen matches nothing after startup. */
   previous?: CliScreenState;
+  /** Finer label from the matching rule or an OSC 7501 `kind`. */
+  detail?: string;
 }
 
 export interface ScreenStateTrackerOptions {
@@ -271,6 +299,34 @@ interface RawHit {
   state: ScreenRuleState;
   rule: ScreenRule;
   text: string;
+}
+
+interface OscLifecycle {
+  state: string;
+  kind?: string;
+  app?: string;
+}
+
+const OSC_LIFECYCLE_STATES = new Set(['working', 'idle', 'done', 'blocked', 'clear']);
+
+/** Parse OSC 7501 payload. Queries (`?`) are ignored. `:` and `;` both separate fields. */
+function parseLifecycleOsc(data: string): OscLifecycle | undefined {
+  const raw = data.trim();
+  if (!raw || raw === '?' || raw.startsWith('?')) return undefined;
+  const fields: Record<string, string> = {};
+  for (const part of raw.split(/[;:]/)) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (key && value && !value.includes('?')) fields[key] = value;
+  }
+  const state = fields.state;
+  if (!state || !OSC_LIFECYCLE_STATES.has(state)) return undefined;
+  const parsed: OscLifecycle = { state };
+  if (fields.kind) parsed.kind = fields.kind;
+  if (fields.app) parsed.app = fields.app;
+  return parsed;
 }
 
 function testRe(re: RegExp, text: string): boolean {
@@ -350,6 +406,9 @@ export class ScreenStateTracker {
   private seenLive = false;
   /** Work or an approval happened since the last idle classification. */
   private workSinceIdle = false;
+  /** Set after the first real OSC 7501 state. Screen rules are then only an approval override. */
+  private oscAuthoritative = false;
+  private osc: OscLifecycle | undefined;
   private readonly coalesceMs: number;
   private pending = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -368,6 +427,20 @@ export class ScreenStateTracker {
     this.term.onTitleChange(title => {
       this.title = title;
     });
+    if (CLI_SCREEN_RULES[this.adapterId]?.lifecycleOsc) {
+      // Return true so xterm swallows the sequence, including `7501;?` probes.
+      // The handler must not write a reply; the PTY is not this terminal's onData.
+      this.term.parser.registerOscHandler(7501, data => {
+        try {
+          const parsed = parseLifecycleOsc(data);
+          if (parsed) {
+            this.osc = parsed;
+            this.oscAuthoritative = true;
+          }
+        } catch { /* isolate */ }
+        return true;
+      });
+    }
     this.current = {
       state: 'starting',
       since: this.now().toISOString(),
@@ -413,7 +486,7 @@ export class ScreenStateTracker {
       if (this.frozen) return;
       this.frozen = true;
       const exitCode = Number.isFinite(code) ? code : 1;
-      this.commit(exitCode === 0 ? 'exited' : 'crashed', this.current.marker, exitCode);
+      this.commit(exitCode === 0 ? 'exited' : 'crashed', this.current.marker, exitCode, this.current.detail);
     } catch { /* isolate */ }
   }
 
@@ -454,10 +527,53 @@ export class ScreenStateTracker {
     if (this.frozen) return;
     const screen = viewportText(this.term);
     const hit = classify(this.adapterId, screen, this.title);
+    if (this.oscAuthoritative) {
+      this.evaluateOsc(screen, hit);
+      return;
+    }
     const next = this.preview(hit?.state);
     const marker = hit ? this.markerFor(hit, screen, next) : undefined;
     this.applyFlags(hit?.state);
-    this.commit(next, marker);
+    this.commit(next, marker, undefined, hit?.rule.detail);
+  }
+
+  /**
+   * OSC 7501 is the lifecycle. Screen rules do not infer turn_done from idle.
+   * A visible approval prompt still wins over `working`, because that prompt
+   * is waiting on a person.
+   */
+  private evaluateOsc(screen: string, hit: RawHit | undefined): void {
+    const osc = this.osc;
+    if (!osc || osc.state === 'clear') return;
+    if (osc.state === 'working' && hit?.state === 'awaiting_approval') {
+      this.commit('awaiting_approval', { id: hit.rule.id, text: hit.text }, undefined, hit.rule.detail ?? 'permission');
+      return;
+    }
+    if (osc.state === 'working') {
+      this.commit('working', { id: 'codex-osc-working', text: 'state=working' });
+      return;
+    }
+    if (osc.state === 'blocked') {
+      const kind = osc.kind;
+      const id = kind ? `codex-osc-blocked:kind=${kind}` : 'codex-osc-blocked';
+      this.commit('awaiting_approval', { id, text: kind ? `kind=${kind}` : 'blocked' }, undefined, kind || 'permission');
+      return;
+    }
+    if (osc.state === 'done') {
+      let text = 'state=done';
+      const completion = CLI_SCREEN_RULES[this.adapterId]?.completion;
+      const extra = completion ? firstMatch(completion, screen) : undefined;
+      if (extra) text = clip(`${text} | ${extra}`);
+      this.commit('turn_done', { id: 'codex-osc-done', text });
+      return;
+    }
+    if (osc.state === 'idle') {
+      if (this.current.state === 'turn_done') {
+        this.commit('turn_done', this.current.marker, undefined, this.current.detail);
+        return;
+      }
+      this.commit('idle', { id: 'codex-osc-idle', text: 'state=idle' });
+    }
   }
 
   private markerFor(hit: RawHit, screen: string, next: CliScreenState): ScreenMarker {
@@ -493,10 +609,12 @@ export class ScreenStateTracker {
     }
   }
 
-  private commit(state: CliScreenState, marker: ScreenMarker | undefined, exitCode?: number): void {
+  private commit(state: CliScreenState, marker: ScreenMarker | undefined, exitCode?: number, detail?: string): void {
     if (state === this.current.state && exitCode === undefined) {
-      if (marker && (marker.id !== this.current.marker?.id || marker.text !== this.current.marker?.text)) {
-        this.current = { ...this.current, marker };
+      const markerChanged = !!marker && (marker.id !== this.current.marker?.id || marker.text !== this.current.marker?.text);
+      const detailChanged = detail !== this.current.detail;
+      if (markerChanged || detailChanged) {
+        this.current = { ...this.current, marker: marker ?? this.current.marker, detail };
       }
       return;
     }
@@ -508,6 +626,7 @@ export class ScreenStateTracker {
       title: this.title || undefined,
       marker,
     };
+    if (detail) next.detail = detail;
     if (exitCode !== undefined) next.exitCode = exitCode;
     if (state === 'unknown') next.previous = previous;
     this.current = next;
@@ -517,7 +636,8 @@ export class ScreenStateTracker {
 
 export function formatSeatStateLog(seatId: string, snapshot: ScreenSnapshot, previous: CliScreenState): string {
   const marker = snapshot.marker ? `${snapshot.marker.id}:"${snapshot.marker.text}"` : '';
-  return `[seat-state] seatId=${seatId} adapter=${snapshot.adapterId} state=${snapshot.state} prev=${previous} since=${snapshot.since} marker=${marker}`;
+  const detail = snapshot.detail ? ` detail=${snapshot.detail}` : '';
+  return `[seat-state] seatId=${seatId} adapter=${snapshot.adapterId} state=${snapshot.state} prev=${previous} since=${snapshot.since}${detail} marker=${marker}`;
 }
 
 /** Injected by the daemon. Unset in tests, so classification has no log side effect. */
