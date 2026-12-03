@@ -35,7 +35,8 @@ import {
   setCachedAuth,
 } from './cliAuth.js';
 import { embeddedSeatCommand } from './adapter.js';
-import { getLastPtyExit, getPtySession, listPtySessions, ptyAvailable, spawnPtySession, unregisterPtySession } from './pty.js';
+import { getLastPtyExit, getPtySession, getSeatState, listPtySessions, listSeatStates, ptyAvailable, spawnPtySession, unregisterPtySession } from './pty.js';
+import { setSeatStateLogger } from './cliScreenState.js';
 import { shouldDropPtyStdin, stripOscColorSequences } from './oscFilter.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Duplex } from 'node:stream';
@@ -288,6 +289,7 @@ async function proxyMcpShimRequest(
 }
 
 export async function startControlServer(options: ControlServerOptions): Promise<RunningControl> {
+  setSeatStateLogger(line => options.log.write(line));
   const token = options.token ?? randomBytes(24).toString('hex');
   function authProbeEnv(): NodeJS.ProcessEnv {
     return { ...process.env, ...(options.env ?? {}) };
@@ -358,11 +360,12 @@ export async function startControlServer(options: ControlServerOptions): Promise
     return headerOne(req, 'x-agent-room-desktop') === '1' || url.searchParams.get('desktop') === '1';
   }
 
-  function describeTerminals(): Array<{ seatId: string; pid: number; cols: number; rows: number; name?: string; code?: string }> {
+  function describeTerminals(): Array<{ seatId: string; pid: number; cols: number; rows: number; name?: string; code?: string; cliState: ReturnType<typeof getSeatState> }> {
     return listPtySessions().map(row => {
       const seat = options.daemon.seats.find(item => item.seatId === row.seatId);
-      if (!seat) return row;
-      return { ...row, name: seat.name, code: seat.code };
+      const cliState = getSeatState(row.seatId);
+      if (!seat) return { ...row, cliState };
+      return { ...row, name: seat.name, code: seat.code, cliState };
     });
   }
 
@@ -631,7 +634,13 @@ export async function startControlServer(options: ControlServerOptions): Promise
           send(res, 404, { error: 'terminal_not_found' }, undefined, cors);
           return;
         }
-        send(res, 200, { seatId: session.seatId, pid: session.pid, cols: session.cols, rows: session.rows }, undefined, cors);
+        send(res, 200, {
+          seatId: session.seatId,
+          pid: session.pid,
+          cols: session.cols,
+          rows: session.rows,
+          cliState: getSeatState(session.seatId),
+        }, undefined, cors);
         return;
       }
     }
@@ -1108,6 +1117,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
         startedAt: seat.startedAt,
       })),
       adapters,
+      seatStates: listSeatStates(),
     };
   }
 
@@ -1115,6 +1125,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
     port,
     token,
     close: () => new Promise(resolve => {
+      setSeatStateLogger(undefined);
       terminalsWss.close();
       server.close(() => resolve());
     }),

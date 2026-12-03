@@ -610,3 +610,90 @@ describe('terminal WS stdin OSC hygiene', () => {
     }
   }, 20_000);
 });
+
+describe('seat CLI state on the local API', () => {
+  it('exposes cliState on terminal routes and seatStates on status', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-term-state-'));
+    const secrets = new SecretRegistry();
+    const log = new DaemonLog(secrets);
+    const adapters = new Map([['codex', new CodexCliAdapter(quietSpawner(), {
+      probe: async () => ({ installed: true, version: 'x', path: '/bin/codex' }),
+    })]]);
+    const daemon = new WakeDaemon({
+      api: {
+        async register() { return { roomInstanceId: 'ri', seatId: 'st', scanFrom: 0 }; },
+        async poll() { return { seats: [] }; },
+        async claim() { return { wakeRunId: 'wr', claims: [] }; },
+        async renew() { return {}; },
+        async progress() { return {}; },
+      },
+      adapters,
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+    });
+    const control = await startControlServer({
+      daemon,
+      credentials: new MemoryCredentialStore(),
+      statePath: join(directory, 'daemon.json'),
+      stateDir: directory,
+      server: 'http://127.0.0.1:9',
+      adapters,
+      secrets,
+      log,
+      getToken: async () => '',
+      setToken: () => {},
+    });
+    try {
+      if (!ptyAvailable()) return;
+      const seatId = `ctrl-screen-${Date.now()}`;
+      const session = spawnPtySession({
+        seatId,
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("Ask Codex to do anything\\n"); setTimeout(() => process.exit(0), 400)'],
+        cwd: directory,
+        env: {},
+        adapterId: 'codex',
+        cols: 80,
+        rows: 24,
+      });
+      const deadline = Date.now() + 4000;
+      let sawIdle = false;
+      let sawRow = false;
+      while (Date.now() < deadline) {
+        const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals?t=${control.token}`);
+        const body = await listed.json() as { terminals: Array<{ seatId: string; cliState?: { state: string; adapterId: string } }> };
+        const row = body.terminals.find(item => item.seatId === seatId);
+        if (row?.cliState) {
+          sawRow = true;
+          expect(row.cliState.adapterId).toBe('codex');
+          if (row.cliState.state === 'idle' || row.cliState.state === 'turn_done') sawIdle = true;
+        }
+        const one = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}?t=${control.token}`);
+        if (one.status === 200) {
+          const detail = await one.json() as { cliState?: { adapterId: string } };
+          expect(detail.cliState?.adapterId).toBe('codex');
+        }
+        if (sawIdle) break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      expect(sawRow).toBe(true);
+      expect(sawIdle).toBe(true);
+      const desktop = await fetch(`http://127.0.0.1:${control.port}/api/desktop/terminals?t=${control.token}`);
+      expect(desktop.status).toBe(200);
+      const desktopBody = await desktop.json() as { terminals: Array<{ seatId: string; cliState?: { adapterId: string } }> };
+      const desk = desktopBody.terminals.find(item => item.seatId === seatId);
+      if (desk) expect(desk.cliState?.adapterId).toBe('codex');
+
+      await session.exited;
+      const status = await fetch(`http://127.0.0.1:${control.port}/api/status?t=${control.token}`);
+      const statusBody = await status.json() as { seatStates: Array<{ seatId: string; state: string; exitCode?: number }> };
+      const seat = statusBody.seatStates.find(row => row.seatId === seatId);
+      expect(seat).toMatchObject({ state: 'exited', exitCode: 0 });
+      const lines = await log.tail(50);
+      expect(lines.some(line => line.includes('[seat-state]') && line.includes(`seatId=${seatId}`))).toBe(true);
+    } finally {
+      await control.close();
+    }
+  }, 15_000);
+});

@@ -433,3 +433,29 @@ describe('codexProjectTrustArg / managed seat dirs', () => {
   });
 });
 
+describe('spawn adapter id', () => {
+  it('passes the adapter id through to the process spawner', async () => {
+    const seen: string[] = [];
+    const spawner: ProcessSpawner = {
+      spawn(_command, _args, opts): SpawnedProcess {
+        seen.push(opts.adapterId ?? '');
+        return {
+          pid: 1,
+          stdout: (async function* () { /* no session json */ })(),
+          exited: Promise.resolve(0),
+        };
+      },
+    };
+    const cursor = createCursorAdapter(spawner, {
+      createChat: async () => '22222222-2222-4222-8222-222222222222',
+    });
+    await cursor.launch({
+      cwd: '/work',
+      env: { AGENT_ROOM_MANAGED: '1' },
+      prompt: 'hello room',
+      model: 'grok-4.7',
+    });
+    expect(seen).toEqual(['cursor-agent']);
+  });
+});
+

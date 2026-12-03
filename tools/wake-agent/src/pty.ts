@@ -1,6 +1,7 @@
 import { appendFileSync, closeSync, mkdirSync, openSync, chmodSync } from 'node:fs';
 import { dirname, basename } from 'node:path';
 import { createRequire } from 'node:module';
+import { ScreenStateTracker, logSeatState, type ScreenSnapshot } from './cliScreenState.js';
 
 export interface PtySession {
   seatId: string;
@@ -25,6 +26,8 @@ export interface SpawnPtyInput {
   cols?: number;
   rows?: number;
   logFile?: string;
+  /** When set, a headless screen tracker is attached. Login and QA PTYs omit it. */
+  adapterId?: string;
 }
 
 type PtyModule = {
@@ -52,6 +55,9 @@ type PtyModule = {
 const registry = new Map<string, PtySession>();
 /** Recent PTY exits (seat removed from registry on exit). Cap retained for UI. */
 const lastExits = new Map<string, { code: number; at: number; tail: string }>();
+/** Live screen trackers plus a bounded set of snapshots kept after exit. */
+const seatTrackers = new Map<string, { tracker: ScreenStateTracker; at: number }>();
+const SEAT_TRACKER_MAX = 40;
 let ptyModule: PtyModule | null | undefined;
 
 /** Bytes of UTF-8 PTY output kept so a docked terminal can replay after idle. */
@@ -156,6 +162,38 @@ export function getLastPtyExit(seatId: string): { code: number; at: number; tail
   return lastExits.get(seatId);
 }
 
+export function getSeatState(seatId: string): ScreenSnapshot | undefined {
+  return seatTrackers.get(seatId)?.tracker.snapshot();
+}
+
+export function listSeatStates(): Array<ScreenSnapshot & { seatId: string }> {
+  return [...seatTrackers.entries()].map(([seatId, entry]) => ({ seatId, ...entry.tracker.snapshot() }));
+}
+
+function rememberTracker(seatId: string, tracker: ScreenStateTracker): void {
+  const previous = seatTrackers.get(seatId);
+  if (previous && previous.tracker !== tracker) {
+    try { previous.tracker.dispose(); } catch { /* isolate */ }
+  }
+  seatTrackers.set(seatId, { tracker, at: Date.now() });
+  while (seatTrackers.size > SEAT_TRACKER_MAX) {
+    let oldestId: string | undefined;
+    let oldestAt = Infinity;
+    for (const [id, entry] of seatTrackers) {
+      if (id === seatId) continue;
+      const frozen = entry.tracker.snapshot().exitCode !== undefined;
+      const rank = frozen ? entry.at : entry.at + 1e15;
+      if (rank < oldestAt) {
+        oldestAt = rank;
+        oldestId = id;
+      }
+    }
+    if (!oldestId) break;
+    try { seatTrackers.get(oldestId)?.tracker.dispose(); } catch { /* isolate */ }
+    seatTrackers.delete(oldestId);
+  }
+}
+
 export function unregisterPtySession(seatId: string): void {
   registry.delete(seatId);
 }
@@ -203,6 +241,21 @@ export function spawnPtySession(input: SpawnPtyInput): PtySession {
     ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
   });
 
+  let tracker: ScreenStateTracker | undefined;
+  if (input.adapterId) {
+    try {
+      tracker = new ScreenStateTracker({
+        adapterId: input.adapterId,
+        cols,
+        rows,
+        onChange: (snapshot, previous) => logSeatState(input.seatId, snapshot, previous),
+      });
+      rememberTracker(input.seatId, tracker);
+    } catch {
+      tracker = undefined;
+    }
+  }
+
   const listeners = new Set<(data: string) => void>();
   const scrollback = createScrollback();
   let exitCode: number | undefined;
@@ -230,12 +283,14 @@ export function spawnPtySession(input: SpawnPtyInput): PtySession {
         logFd = undefined;
       }
       if (registry.get(input.seatId) === session) registry.delete(input.seatId);
+      try { tracker?.exit(exitCode); } catch { /* isolate */ }
       resolve(exitCode);
     });
   });
 
   term.onData(data => {
     scrollback.append(data);
+    try { void tracker?.feed(data); } catch { /* isolate */ }
     if (logFd !== undefined) {
       try { appendFileSync(logFd, data); } catch { /* best-effort */ }
     }
@@ -265,6 +320,7 @@ export function spawnPtySession(input: SpawnPtyInput): PtySession {
         term.resize(c, r);
         session.cols = c;
         session.rows = r;
+        try { tracker?.resize(c, r); } catch { /* isolate */ }
       } catch {
         // Already exited under ConPTY before onExit set exitCode — no-op.
         markDead();
@@ -295,4 +351,8 @@ export function clearPtyRegistryForTests(): void {
   }
   registry.clear();
   lastExits.clear();
+  for (const entry of seatTrackers.values()) {
+    try { entry.tracker.dispose(); } catch { /* isolate */ }
+  }
+  seatTrackers.clear();
 }

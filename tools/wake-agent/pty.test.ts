@@ -2,12 +2,14 @@ import { describe, expect, it, afterEach } from 'vitest';
 import {
   clearPtyRegistryForTests,
   getPtySession,
+  getSeatState,
   listPtySessions,
   ptyAvailable,
   seatIdFromLogFile,
   spawnPtySession,
   unregisterPtySession,
 } from './src/pty.js';
+import { setSeatStateLogger } from './src/cliScreenState.js';
 
 afterEach(() => {
   clearPtyRegistryForTests();
@@ -152,5 +154,45 @@ describe.skipIf(!ptyAvailable())('pty smoke', () => {
     expect(() => session.resize(90, 20)).not.toThrow();
     expect(() => session.write('still-noop\n')).not.toThrow();
     unregisterPtySession(seatId);
+  }, 15_000);
+
+  it('tracks the CLI screen when adapterId is set and ignores PTYs without one', async () => {
+    const lines: string[] = [];
+    setSeatStateLogger(line => lines.push(line));
+    const plain = spawnPtySession({
+      seatId: `test-pty-plain-${Date.now()}`,
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("Ask Codex to do anything\\n")'],
+      cwd: process.cwd(),
+      env: {},
+      cols: 80,
+      rows: 24,
+    });
+    await plain.exited;
+    expect(getSeatState(plain.seatId)).toBeUndefined();
+
+    const seatId = `test-pty-screen-${Date.now()}`;
+    const session = spawnPtySession({
+      seatId,
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("Ask Codex to do anything\\n"); setTimeout(() => process.exit(0), 200)'],
+      cwd: process.cwd(),
+      env: {},
+      adapterId: 'codex',
+      cols: 80,
+      rows: 24,
+    });
+    const deadline = Date.now() + 5000;
+    let state = getSeatState(seatId)?.state;
+    while (state !== 'exited' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30));
+      state = getSeatState(seatId)?.state;
+    }
+    expect(getSeatState(seatId)?.state).toBe('exited');
+    expect(getSeatState(seatId)?.exitCode).toBe(0);
+    expect(lines.some(line => line.includes(`seatId=${seatId}`) && line.includes('state=idle'))).toBe(true);
+    expect(lines.some(line => line.includes('state=exited') && line.includes('marker='))).toBe(true);
+    expect(lines.every(line => line.length < 400)).toBe(true);
+    session.kill();
   }, 15_000);
 });

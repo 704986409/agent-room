@@ -17,6 +17,7 @@ import { pairComplete, pairWithLogin, serverOrigin, unpair, deviceCredentialKey 
 import { pairedServerUrl } from './mcpconfig.js';
 import { SecretRegistry } from './redact.js';
 import { getPtySession } from './pty.js';
+import { setSeatStateLogger } from './cliScreenState.js';
 import { inspectProcess, readState, writeState } from './state.js';
 import { defaultRoomsDir } from './seatFiles.js';
 
@@ -216,6 +217,7 @@ async function runDaemonLocked(statePath: string, mode: {
   if (holder) secrets.add(holder);
   const tokenOf = async () => holder;
   const log = new DaemonLog(secrets, join(stateDir, 'daemon.log'));
+  setSeatStateLogger(line => log.write(line));
   // Safety net: network/async errors (undici AbortSignal.timeout, PTY races)
   // must never kill the daemon or the :17421 control server.
   process.on('unhandledRejection', reason => {

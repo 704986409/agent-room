@@ -69,6 +69,8 @@ export interface ProcessSpawner {
      * AGENT_ROOM_TERMINAL=system keeps the system console / wrapInTerminal path.
      */
     terminalTitle?: string;
+    /** Managed seat adapter. Embedded PTYs use it to classify the CLI screen. */
+    adapterId?: string;
   }): SpawnedProcess;
 }
 
@@ -617,9 +619,9 @@ export class CliAdapter implements LauncherAdapter {
     const title = opts.title ?? `Agent Room · ${this.id}`;
     const command = this.executable();
     if (this.directSpawn) {
-      return this.spawner.spawn(command, args, { ...opts, terminalTitle: undefined });
+      return this.spawner.spawn(command, args, { ...opts, terminalTitle: undefined, adapterId: this.id });
     }
-    return this.spawner.spawn(command, args, { ...opts, terminalTitle: title });
+    return this.spawner.spawn(command, args, { ...opts, terminalTitle: title, adapterId: this.id });
   }
 
   private assertModel(model: string): void {
@@ -1042,6 +1044,7 @@ export function nodeSpawner(): ProcessSpawner {
           cwd,
           env: opts.env,
           logFile,
+          adapterId: opts.adapterId,
         });
         return {
           pid: session.pid,
