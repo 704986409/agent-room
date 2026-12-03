@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.28-v2 (pack)
+
+App semver **0.1.28**; pack/tag label **Agent-Room-0.1.28-v2** / `desktop-v0.1.28-v2`.
+
+- Seat CLI state: keep the previous state across short unmatched screens (grace 3 s, then `unknown`); exit goes straight to `exited`/`crashed`.
+- Codex `turn_done` marker uses the latest `Worked for` line, not the previous turn's.
+- Cursor `/model` picker recognised (`detail=menu`).
+
 ## 0.1.28-v1 (pack)
 
 App semver **0.1.28**; pack/tag label **Agent-Room-0.1.28-v1** / `desktop-v0.1.28-v1`.
