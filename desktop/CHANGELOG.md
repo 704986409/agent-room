@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.28-v1 (pack)
+
+App semver **0.1.28**; pack/tag label **Agent-Room-0.1.28-v1** / `desktop-v0.1.28-v1`.
+
+- Daemon reads each seat's terminal screen (headless xterm) and logs CLI state: starting / idle / working / awaiting_approval / turn_done / exited / crashed / unknown (+ detail such as workspace_trust).
+- Codex via OSC 7501 lifecycle; Cursor CLI and agy via recorded screen rules. No timers.
+- Exposed in daemon.log (`[seat-state]`), `/api/status` (`seatStates`) and `/api/terminals` (`cliState`). Observe-only: wake/inject/UI unchanged.
+
 ## 0.1.27-v8 (pack)
 
 App semver **0.1.27**; pack/tag label **Agent-Room-0.1.27-v8** / `desktop-v0.1.27-v8`.
