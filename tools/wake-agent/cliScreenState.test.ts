@@ -8,6 +8,7 @@ import {
   formatSeatStateLog,
   setSeatStateLogger,
   type CliScreenState,
+  type ScreenSnapshot,
 } from './src/cliScreenState.js';
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/cli-screens');
@@ -59,6 +60,7 @@ interface Sample {
   state: CliScreenState;
   detail?: string;
   marker?: string;
+  markerText?: string;
 }
 
 async function replay(name: string, adapterId: string, cols: number, rows: number) {
@@ -67,7 +69,13 @@ async function replay(name: string, adapterId: string, cols: number, rows: numbe
   let due: number | null = null;
   const note = (ms: number) => {
     const snap = term.snapshot();
-    samples.push({ ms, state: snap.state, detail: snap.detail, marker: snap.marker?.id });
+    samples.push({
+      ms,
+      state: snap.state,
+      detail: snap.detail,
+      marker: snap.marker?.id,
+      markerText: snap.marker?.text,
+    });
   };
   for (const ev of parseFixture(name)) {
     if (due !== null && ev.ms >= due) {
@@ -178,13 +186,20 @@ describe('synthetic screens', () => {
     expect(bad.snapshot()).toMatchObject({ state: 'crashed', exitCode: 1 });
   });
 
-  it('keeps the previous state when nothing matches after startup', async () => {
-    const term = tracker('codex', 80, 24);
-    await show(term, 'Ask Codex to do anything\r\n');
+  it('holds the last state through a short miss, then unknown with previous', async () => {
+    vi.useFakeTimers();
+    const term = open('codex', { unknownGraceMs: 200 });
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    const marker = term.snapshot().marker;
     expect(term.snapshot().state).toBe('idle');
-    await show(term, '\x1b[2J\x1b[Hjust a blank thought\r\n');
+    await showFake(term, '\x1b[2J\x1b[Hjust a blank thought\r\n');
+    await vi.advanceTimersByTimeAsync(199);
+    expect(term.snapshot().state).toBe('idle');
+    expect(term.snapshot().marker).toEqual(marker);
+    await vi.advanceTimersByTimeAsync(1);
     expect(term.snapshot().state).toBe('unknown');
     expect(term.snapshot().previous).toBe('idle');
+    expect(term.snapshot().marker).toBeUndefined();
   });
 
   it('runs an empty table for unknown adapters, including claude', async () => {
@@ -541,6 +556,14 @@ describe('fixture replays', () => {
     expect(term.snapshot()).toMatchObject({ state: 'exited', exitCode: 0 });
   }, 20_000);
 
+  it('follows cursor5: model picker stays idle, Ctrl+D exits 0, no unknown', async () => {
+    const { samples, seq, term } = await replay('cursor5-picker-linux.stream.log', 'cursor-agent', 100, 30);
+    expect(collapsed(seq)).toEqual(['starting', 'idle', 'exited']);
+    expect(samples.some(sample => sample.state === 'unknown')).toBe(false);
+    expect(samples.some(sample => sample.state === 'idle' && sample.marker === 'cursor-idle-picker')).toBe(true);
+    expect(term.snapshot()).toMatchObject({ state: 'exited', exitCode: 0 });
+  }, 20_000);
+
   it('follows cursor4: idle, work, approval, work, exit 0', async () => {
     const { seq } = await replay('cursor4-linux.stream.log', 'cursor-agent', 100, 30);
     expect(collapsed(seq)).toEqual([
@@ -562,13 +585,23 @@ describe('fixture replays', () => {
 
   it('follows agy1 from the trust screen through a finished turn', async () => {
     const { seq } = await replay('agy1-linux.stream.log', 'agy', 100, 30);
-    expect(collapsed(seq)).toEqual(['starting', 'idle', 'working', 'turn_done', 'unknown', 'exited']);
+    expect(collapsed(seq)).toEqual(['starting', 'idle', 'working', 'turn_done', 'exited']);
   }, 20_000);
 
   it('follows agy3 approval, then the idle screen after esc', async () => {
     const { seq } = await replay('agy3-linux.stream.log', 'agy', 100, 30);
     expect(collapsed(seq)).toEqual([
-      'starting', 'idle', 'working', 'awaiting_approval', 'turn_done', 'unknown', 'exited',
+      'starting', 'idle', 'working', 'awaiting_approval', 'turn_done', 'exited',
+    ]);
+  }, 20_000);
+
+  it('settles each Codex turn_done marker on the latest Worked for line', async () => {
+    const { samples } = await replay('codex-conpty-m001.stream.log', 'codex', 120, 40);
+    expect(settledTurnDone(samples).map(workedFor)).toEqual([
+      'Worked for 12s',
+      'Worked for 9s',
+      'Worked for 10s',
+      'Worked for 1m 40s',
     ]);
   }, 20_000);
 });
@@ -589,3 +622,233 @@ function fmtChange(sample: Sample): string {
   const clock = new Date(sample.ms + 9 * 3600 * 1000).toISOString().slice(11, 23);
   return `${sample.state}@${clock}`;
 }
+
+function settledTurnDone(samples: Sample[]): string[] {
+  const out: string[] = [];
+  let run: string | undefined;
+  for (const sample of samples) {
+    if (sample.state === 'turn_done') run = sample.markerText ?? '';
+    else if (run !== undefined) {
+      out.push(run);
+      run = undefined;
+    }
+  }
+  if (run !== undefined) out.push(run);
+  return out;
+}
+
+function workedFor(text: string): string | undefined {
+  return /Worked for (?:\d+m )?\d+s/.exec(text)?.[0];
+}
+
+function open(adapterId: string, extra: {
+  unknownGraceMs?: number;
+  onChange?: (snapshot: ScreenSnapshot, previous: CliScreenState) => void;
+} = {}): ScreenStateTracker {
+  return new ScreenStateTracker({
+    adapterId,
+    cols: 100,
+    rows: 30,
+    coalesceMs: 1e9,
+    ...extra,
+  });
+}
+
+async function showFake(term: ScreenStateTracker, chunk: string): Promise<void> {
+  const pending = term.feed(chunk);
+  await vi.advanceTimersByTimeAsync(1);
+  await pending;
+  term.flush();
+}
+
+describe('unknown grace', () => {
+  it('keeps awaiting_approval for five minutes when no further chunks arrive', async () => {
+    vi.useFakeTimers();
+    const term = new ScreenStateTracker({ adapterId: 'agy', cols: 100, rows: 30 });
+    const pending = term.feed('Requesting permission for:\r\n   hostname\r\n');
+    await vi.advanceTimersByTimeAsync(20);
+    await pending;
+    await vi.advanceTimersByTimeAsync(50);
+    expect(term.snapshot().state).toBe('awaiting_approval');
+    const since = term.snapshot().since;
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    expect(term.snapshot().state).toBe('awaiting_approval');
+    expect(term.snapshot().since).toBe(since);
+  });
+
+  it('drops a 168ms miss and a 1.5s miss without emitting unknown', async () => {
+    vi.useFakeTimers();
+    const seen: CliScreenState[] = [];
+    const term = open('codex', {
+      onChange: snapshot => seen.push(snapshot.state),
+    });
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    const marker = term.snapshot().marker;
+    await showFake(term, '\x1b[2J\x1b[H\r\n');
+    await vi.advanceTimersByTimeAsync(168);
+    expect(term.snapshot().state).toBe('idle');
+    expect(term.snapshot().marker).toEqual(marker);
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    expect(term.snapshot().state).toBe('idle');
+
+    await showFake(term, '\x1b[2J\x1b[Hredraw\r\n');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(term.snapshot().state).toBe('idle');
+    expect(term.snapshot().marker).toEqual(marker);
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    expect(seen).not.toContain('unknown');
+    expect(term.snapshot().state).toBe('idle');
+  });
+
+  it('commits unknown after the grace, measured from the first miss, then recovers', async () => {
+    vi.useFakeTimers();
+    const term = open('codex', { unknownGraceMs: 200 });
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    await showFake(term, '\x1b[2J\x1b[H\r\n');
+    await vi.advanceTimersByTimeAsync(100);
+    await showFake(term, '\x1b[2J\x1b[Hstill nothing\r\n');
+    await vi.advanceTimersByTimeAsync(98);
+    expect(term.snapshot().state).toBe('idle');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(term.snapshot()).toMatchObject({ state: 'unknown', previous: 'idle' });
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    expect(term.snapshot().state).toBe('idle');
+    expect(term.snapshot().previous).toBeUndefined();
+  });
+
+  it('uses AdapterRules.unknownGraceMs when the tracker option is omitted', async () => {
+    vi.useFakeTimers();
+    CLI_SCREEN_RULES.codex!.unknownGraceMs = 80;
+    try {
+      const term = open('codex');
+      await showFake(term, 'Ask Codex to do anything\r\n');
+      await showFake(term, '\x1b[2J\x1b[H\r\n');
+      await vi.advanceTimersByTimeAsync(79);
+      expect(term.snapshot().state).toBe('idle');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(term.snapshot()).toMatchObject({ state: 'unknown', previous: 'idle' });
+    } finally {
+      delete CLI_SCREEN_RULES.codex!.unknownGraceMs;
+    }
+  });
+
+  it('exits and crashes from the held state while a miss is pending', async () => {
+    vi.useFakeTimers();
+    const seen: Array<{ state: CliScreenState; previous: CliScreenState }> = [];
+    const ok = open('codex', {
+      unknownGraceMs: 200,
+      onChange: (snapshot, previous) => seen.push({ state: snapshot.state, previous }),
+    });
+    await showFake(ok, 'Ask Codex to do anything\r\n');
+    const marker = ok.snapshot().marker;
+    await showFake(ok, '\x1b[2J\x1b[H\r\n');
+    ok.exit(0);
+    expect(ok.snapshot()).toMatchObject({ state: 'exited', exitCode: 0, marker });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ok.snapshot().state).toBe('exited');
+    expect(seen.map(row => row.state)).toEqual(['idle', 'exited']);
+    expect(seen.map(row => row.previous)).not.toContain('unknown');
+
+    const crashed: CliScreenState[] = [];
+    const watched = new ScreenStateTracker({
+      adapterId: 'agy',
+      cols: 100,
+      rows: 30,
+      coalesceMs: 1e9,
+      unknownGraceMs: 200,
+      onChange: snapshot => crashed.push(snapshot.state),
+    });
+    await showFake(watched, '? for shortcuts\r\n');
+    const held = watched.snapshot().marker;
+    await showFake(watched, '\x1b[2J\x1b[H\r\n');
+    watched.exit(1);
+    expect(watched.snapshot()).toMatchObject({ state: 'crashed', exitCode: 1, marker: held });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(crashed).toEqual(['idle', 'crashed']);
+  });
+
+  it('does not arm unknown before the first live screen or for an empty rule table', async () => {
+    vi.useFakeTimers();
+    const fresh = open('codex', { unknownGraceMs: 50 });
+    await showFake(fresh, '\x1b[2J\x1b[H\r\n');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fresh.snapshot().state).toBe('starting');
+
+    const claude = open('claude', { unknownGraceMs: 50 });
+    await showFake(claude, 'Ask Codex to do anything\r\nWorking (3s • esc to interrupt)\r\n');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(claude.snapshot().state).toBe('starting');
+  });
+
+  it('cancels the grace timer on dispose', async () => {
+    vi.useFakeTimers();
+    const term = open('codex', { unknownGraceMs: 50 });
+    await showFake(term, 'Ask Codex to do anything\r\n');
+    await showFake(term, '\x1b[2J\x1b[H\r\n');
+    term.dispose();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(term.snapshot().state).toBe('idle');
+  });
+});
+
+describe('completion marker', () => {
+  it('uses the bottom-most Worked for line, including 1m 40s', async () => {
+    const term = tracker('codex', 80, 24);
+    await show(term, 'Working (3s • esc to interrupt)\r\n');
+    await show(term, [
+      '\x1b[2J\x1b[HWorked for 56s',
+      'Ask Codex to do anything',
+      'Worked for 6s',
+      '? for shortcuts',
+    ].join('\r\n'));
+    expect(term.snapshot().state).toBe('turn_done');
+    expect(term.snapshot().marker?.text).toContain('Worked for 6s');
+    expect(term.snapshot().marker?.text).not.toContain('56s');
+
+    const minutes = tracker('codex', 80, 24);
+    await show(minutes, '\x1b]7501;state=working:app=codex\x1b\\');
+    await show(minutes, '\x1b]7501;state=done:app=codex\x1b\\Worked for 1m 40s\r\n');
+    expect(minutes.snapshot().marker?.text).toContain('Worked for 1m 40s');
+  });
+
+  it('ignores the previous turn when OSC done arrives before the redraw', async () => {
+    const seen: string[] = [];
+    const term = new ScreenStateTracker({
+      adapterId: 'codex',
+      cols: 80,
+      rows: 24,
+      coalesceMs: 1e9,
+      onChange: snapshot => { if (snapshot.marker?.text) seen.push(snapshot.marker.text); },
+    });
+    await show(term, 'Worked for 56s\r\nAsk Codex to do anything\r\n\x1b]7501;state=working:app=codex\x1b\\');
+    expect(term.snapshot().state).toBe('working');
+    await show(term, '\x1b]7501;state=done:app=codex\x1b\\');
+    expect(term.snapshot()).toMatchObject({ state: 'turn_done', marker: { text: 'state=done' } });
+    await show(term, 'Worked for 56s\r\nWorked for 6s\r\n\x1b]7501;state=idle:app=codex\x1b\\');
+    expect(term.snapshot().state).toBe('turn_done');
+    expect(term.snapshot().marker?.text).toContain('Worked for 6s');
+    expect(term.snapshot().marker?.text).not.toContain('56s');
+    expect(seen.some(text => text.includes('56s'))).toBe(false);
+  });
+});
+
+describe('cursor model picker', () => {
+  it('keeps turn_done when the picker opens after a completed turn', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, '  ⠘⠣ Working\r\n  → Add a follow-up      ctrl+c to stop\r\n');
+    expect(term.snapshot().state).toBe('working');
+    await show(term, '\x1b[2J\x1b[H  → Add a follow-up\r\n');
+    expect(term.snapshot().state).toBe('turn_done');
+    await show(term, [
+      '  → Plan, search, build anything',
+      ' Available models                                                                     Max mode: OFF',
+      ' Filter:',
+      ' Type to filter • Enter to select • Tab to edit',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({
+      state: 'turn_done',
+      detail: 'menu',
+      marker: { id: 'cursor-idle-picker' },
+    });
+  });
+});

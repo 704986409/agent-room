@@ -57,6 +57,22 @@ const registry = new Map<string, PtySession>();
 const lastExits = new Map<string, { code: number; at: number; tail: string }>();
 /** Live screen trackers plus a bounded set of snapshots kept after exit. */
 const seatTrackers = new Map<string, { tracker: ScreenStateTracker; at: number }>();
+
+/** First PTY tracker construction freezes this. Later env edits do not apply. */
+let seatUnknownGraceMs: number | undefined;
+let seatUnknownGraceRead = false;
+
+function readSeatUnknownGraceMs(): number | undefined {
+  if (!seatUnknownGraceRead) {
+    seatUnknownGraceRead = true;
+    const raw = process.env.AGENT_ROOM_SEAT_UNKNOWN_GRACE_MS;
+    if (raw != null && raw.trim() !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0) seatUnknownGraceMs = n;
+    }
+  }
+  return seatUnknownGraceMs;
+}
 const SEAT_TRACKER_MAX = 40;
 let ptyModule: PtyModule | null | undefined;
 
@@ -244,10 +260,12 @@ export function spawnPtySession(input: SpawnPtyInput): PtySession {
   let tracker: ScreenStateTracker | undefined;
   if (input.adapterId) {
     try {
+      const unknownGraceMs = readSeatUnknownGraceMs();
       tracker = new ScreenStateTracker({
         adapterId: input.adapterId,
         cols,
         rows,
+        ...(unknownGraceMs !== undefined ? { unknownGraceMs } : {}),
         onChange: (snapshot, previous) => logSeatState(input.seatId, snapshot, previous),
       });
       rememberTracker(input.seatId, tracker);

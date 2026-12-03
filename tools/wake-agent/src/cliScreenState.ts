@@ -40,6 +40,11 @@ export interface AdapterRules {
   /** Optional turn-completion line folded into the turn_done marker. */
   completion?: RegExp;
   /**
+   * How long a post-startup miss must last before the state becomes `unknown`.
+   * Overrides the tracker default; an explicit tracker option still wins.
+   */
+  unknownGraceMs?: number;
+  /**
    * This CLI reports its own lifecycle on OSC 7501 (`state=working`, …).
    * Once any such state arrives it is authoritative. Adapters that only
    * probe with `7501;?` must leave this unset so the tracker does not
@@ -192,6 +197,15 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         verified: 'linux',
       },
       {
+        // `/model` covers the composer. Esc closes it. Must beat the composer
+        // idle rules, and must not look like working or approval.
+        id: 'cursor-idle-picker',
+        state: 'idle',
+        all: [/Available models/, /Enter to select/],
+        detail: 'menu',
+        verified: 'linux',
+      },
+      {
         id: 'cursor-idle-fresh',
         state: 'idle',
         any: [/Plan, search, build anything/],
@@ -291,7 +305,7 @@ export interface ScreenSnapshot {
   title?: string;
   exitCode?: number;
   adapterId: string;
-  /** Prior reported state. Set when the screen matches nothing after startup. */
+  /** Prior reported state. Set when a miss outlasts the unknown grace. */
   previous?: CliScreenState;
   /** Finer label from the matching rule or an OSC 7501 `kind`. */
   detail?: string;
@@ -306,6 +320,18 @@ export interface ScreenStateTrackerOptions {
   now?: () => Date;
   /** Screen-eval coalesce window. Default 50ms. Does not change state by itself. */
   coalesceMs?: number;
+  /**
+   * Hold the last state this long when nothing matches after startup.
+   * Default 3000. Wins over `AdapterRules.unknownGraceMs`.
+   */
+  unknownGraceMs?: number;
+}
+
+const DEFAULT_UNKNOWN_GRACE_MS = 3000;
+
+function finiteGrace(ms: number | undefined): number | undefined {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return undefined;
+  return ms;
 }
 
 interface RawHit {
@@ -353,6 +379,21 @@ function firstMatch(re: RegExp, text: string): string | undefined {
   const raw = match?.[0];
   if (!raw) return undefined;
   return raw.replace(/\s+/g, ' ').trim();
+}
+
+/** Bottom-most match in viewport order (the string is top-to-bottom). */
+function lastMatch(re: RegExp, text: string): string | undefined {
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  const global = new RegExp(re.source, flags);
+  let last: string | undefined;
+  for (;;) {
+    const match = global.exec(text);
+    if (!match) break;
+    last = match[0];
+    if (match[0].length === 0) global.lastIndex += 1;
+  }
+  if (!last) return undefined;
+  return last.replace(/\s+/g, ' ').trim();
 }
 
 function clip(text: string): string {
@@ -403,8 +444,9 @@ function viewportText(term: Terminal): string {
 }
 
 /**
- * One headless terminal per managed seat. State changes only when a later
- * screen evaluation (or PTY exit) produces a different state — never on a timer.
+ * One headless terminal per managed seat. A matched screen keeps its state
+ * until a later evaluation says otherwise. The only timer that changes state
+ * is the unknown grace, and it only moves a held state to `unknown`.
  */
 export class ScreenStateTracker {
   readonly adapterId: string;
@@ -422,15 +464,28 @@ export class ScreenStateTracker {
   /** Set after the first real OSC 7501 state. Screen rules are then only an approval override. */
   private oscAuthoritative = false;
   private osc: OscLifecycle | undefined;
+  /**
+   * Bottom-most completion line on the screen when this seat last entered
+   * `working`. A later turn_done whose bottom-most line is still that text
+   * is the previous turn (OSC `done` often beats the redraw).
+   */
+  private completionAtWorking: string | undefined;
   private readonly coalesceMs: number;
+  private readonly unknownGraceMs: number;
   private pending = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Armed on the first consecutive miss. Only this timer may commit `unknown`. */
+  private unknownTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: ScreenStateTrackerOptions) {
     this.adapterId = options.adapterId;
     this.onChange = options.onChange;
     this.now = options.now ?? (() => new Date());
     this.coalesceMs = options.coalesceMs ?? COALESCE_MS;
+    const adapterGrace = CLI_SCREEN_RULES[options.adapterId]?.unknownGraceMs;
+    this.unknownGraceMs = finiteGrace(options.unknownGraceMs)
+      ?? finiteGrace(adapterGrace)
+      ?? DEFAULT_UNKNOWN_GRACE_MS;
     this.term = new TerminalCtor({
       cols: Math.max(2, options.cols),
       rows: Math.max(1, options.rows),
@@ -467,6 +522,7 @@ export class ScreenStateTracker {
     try {
       this.stopped = true;
       this.clearTimer();
+      this.clearUnknownGrace();
     } catch { /* isolate */ }
   }
 
@@ -496,6 +552,7 @@ export class ScreenStateTracker {
   exit(code: number): void {
     try {
       this.clearTimer();
+      this.clearUnknownGrace();
       if (this.frozen) return;
       this.frozen = true;
       const exitCode = Number.isFinite(code) ? code : 1;
@@ -536,15 +593,44 @@ export class ScreenStateTracker {
     this.pending = false;
   }
 
+  private clearUnknownGrace(): void {
+    if (!this.unknownTimer) return;
+    clearTimeout(this.unknownTimer);
+    this.unknownTimer = undefined;
+  }
+
+  /** Keep the current state until the miss has lasted `unknownGraceMs`. */
+  private armUnknownGrace(): void {
+    if (this.unknownTimer || this.frozen || this.stopped) return;
+    try {
+      this.unknownTimer = setTimeout(() => {
+        this.unknownTimer = undefined;
+        try {
+          if (this.frozen || this.stopped) return;
+          this.commit('unknown', undefined);
+        } catch { /* isolate */ }
+      }, this.unknownGraceMs);
+      this.unknownTimer.unref?.();
+    } catch { /* isolate */ }
+  }
+
   private evaluate(): void {
     if (this.frozen) return;
     const screen = viewportText(this.term);
     const hit = classify(this.adapterId, screen, this.title);
     if (this.oscAuthoritative) {
+      this.clearUnknownGrace();
       this.evaluateOsc(screen, hit);
       return;
     }
+    // A redraw/clear between two good screens is not a new state yet.
+    if (!hit && this.seenLive) {
+      this.armUnknownGrace();
+      return;
+    }
+    this.clearUnknownGrace();
     const next = this.preview(hit?.state);
+    if (next === 'working') this.rememberWorkingCompletion(screen);
     const marker = hit ? this.markerFor(hit, screen, next) : undefined;
     this.applyFlags(hit?.state);
     this.commit(next, marker, undefined, hit?.rule.detail);
@@ -563,6 +649,7 @@ export class ScreenStateTracker {
       return;
     }
     if (osc.state === 'working') {
+      this.rememberWorkingCompletion(screen);
       this.commit('working', { id: 'codex-osc-working', text: 'state=working' });
       return;
     }
@@ -572,28 +659,49 @@ export class ScreenStateTracker {
       this.commit('awaiting_approval', { id, text: kind ? `kind=${kind}` : 'blocked' }, undefined, kind || 'permission');
       return;
     }
-    if (osc.state === 'done') {
-      let text = 'state=done';
-      const completion = CLI_SCREEN_RULES[this.adapterId]?.completion;
-      const extra = completion ? firstMatch(completion, screen) : undefined;
-      if (extra) text = clip(`${text} | ${extra}`);
-      this.commit('turn_done', { id: 'codex-osc-done', text });
+    if (osc.state === 'done' || (osc.state === 'idle' && this.current.state === 'turn_done')) {
+      this.commit('turn_done', this.oscDoneMarker(screen), undefined, this.current.detail);
       return;
     }
     if (osc.state === 'idle') {
-      if (this.current.state === 'turn_done') {
-        this.commit('turn_done', this.current.marker, undefined, this.current.detail);
-        return;
-      }
       this.commit('idle', { id: 'codex-osc-idle', text: 'state=idle' });
     }
+  }
+
+  private oscDoneMarker(screen: string): ScreenMarker {
+    let text = 'state=done';
+    const extra = this.freshCompletion(screen);
+    if (extra) text = clip(`${text} | ${extra}`);
+    return { id: 'codex-osc-done', text };
+  }
+
+  private completionText(screen: string): string | undefined {
+    const completion = CLI_SCREEN_RULES[this.adapterId]?.completion;
+    return completion ? lastMatch(completion, screen) : undefined;
+  }
+
+  /** Snapshot the line that is already on screen as this turn starts. */
+  private rememberWorkingCompletion(screen: string): void {
+    if (this.current.state === 'working') return;
+    this.completionAtWorking = this.completionText(screen);
+  }
+
+  /**
+   * Bottom-most completion line, unless it is the same text we saw when the
+   * turn entered `working` — that one is still the previous turn.
+   * A legitimately identical duration back-to-back then shows no extra
+   * rather than a wrong one.
+   */
+  private freshCompletion(screen: string): string | undefined {
+    const extra = this.completionText(screen);
+    if (!extra || extra === this.completionAtWorking) return undefined;
+    return extra;
   }
 
   private markerFor(hit: RawHit, screen: string, next: CliScreenState): ScreenMarker {
     let text = hit.text;
     if (next === 'turn_done') {
-      const completion = CLI_SCREEN_RULES[this.adapterId]?.completion;
-      const extra = completion ? firstMatch(completion, screen) : undefined;
+      const extra = this.freshCompletion(screen);
       if (extra) text = clip(`${text} | ${extra}`);
     }
     return { id: hit.rule.id, text };
