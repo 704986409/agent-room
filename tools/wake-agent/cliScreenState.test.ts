@@ -370,6 +370,78 @@ describe('synthetic screens', () => {
     expect(codex.snapshot()).toMatchObject({ state: 'starting', detail: 'update_prompt', marker: { id: 'codex-starting-update' } });
   });
 
+  it('keeps a live trust dialog and drops it once the composer is visible', async () => {
+    const cursorLive = tracker('cursor-agent', 100, 30);
+    await show(cursorLive, [
+      'Workspace Trust Required',
+      'Do you trust the contents of this directory?',
+      '▶ [a] Trust this workspace',
+      '⏳ Trusting workspace...',
+    ].join('\r\n'));
+    expect(cursorLive.snapshot()).toMatchObject({
+      state: 'starting',
+      detail: 'workspace_trust',
+      marker: { id: 'cursor-starting-trust' },
+    });
+
+    const cursorStale = tracker('cursor-agent', 100, 30);
+    await show(cursorStale, [
+      'Workspace Trust Required',
+      '⏳ Trusting workspace...',
+      '→ Plan, search, build anything',
+    ].join('\r\n'));
+    expect(cursorStale.snapshot().state).toBe('idle');
+    expect(cursorStale.snapshot().detail).toBeUndefined();
+
+    const cursorTyped = tracker('cursor-agent', 100, 30);
+    await show(cursorTyped, '⏳ Trusting workspace...\r\n→ n/exit\r\n');
+    expect(cursorTyped.snapshot().state).toBe('idle');
+
+    const agyLive = tracker('agy', 100, 30);
+    await show(agyLive, [
+      'Accessing workspace:',
+      'Do you trust the contents of this project?',
+      '> Yes, I trust this folder',
+      '  No, exit',
+    ].join('\r\n'));
+    expect(agyLive.snapshot()).toMatchObject({
+      state: 'starting',
+      detail: 'workspace_trust',
+      marker: { id: 'agy-starting-trust' },
+    });
+
+    const agyFooter = tracker('agy', 100, 30);
+    await show(agyFooter, 'Do you trust the contents of this project?\r\n? for shortcuts\r\n');
+    expect(agyFooter.snapshot().state).toBe('idle');
+    expect(agyFooter.snapshot().detail).toBeUndefined();
+
+    const agyBox = tracker('agy', 100, 30);
+    await show(agyBox, [
+      'Accessing workspace:',
+      '────────────────────────────────────────────────────────────────────────────────────────────────────',
+      '> ',
+      '────────────────────────────────────────────────────────────────────────────────────────────────────',
+      'auto · Gemini 4 Neon · high',
+    ].join('\r\n'));
+    expect(agyBox.snapshot().state).toBe('idle');
+    expect(agyBox.snapshot().detail).toBeUndefined();
+
+    const codexTrust = tracker('codex', 80, 24);
+    await show(codexTrust, 'Trust this folder?\r\n› 1. Trust and continue\r\n');
+    expect(codexTrust.snapshot()).toMatchObject({ state: 'starting', detail: 'workspace_trust' });
+    await show(codexTrust, '\x1b[2J\x1b[HTrust this folder?\r\nAsk Codex to do anything\r\n');
+    expect(codexTrust.snapshot().state).toBe('idle');
+    expect(codexTrust.snapshot().detail).toBeUndefined();
+
+    const codexUpdate = tracker('codex', 80, 24);
+    await show(codexUpdate, 'Update available\r\nUpdate now\r\nenter continue · esc skip\r\n');
+    expect(codexUpdate.snapshot()).toMatchObject({ state: 'starting', detail: 'update_prompt' });
+    await show(codexUpdate, '\x1b[2J\x1b[HUpdate available!\r\nAsk Codex to do anything\r\n');
+    expect(codexUpdate.snapshot().state).toBe('idle');
+    await show(codexUpdate, '\x1b[2J\x1b[HUpdate available!\r\nWorking (3s • esc to interrupt)\r\n');
+    expect(codexUpdate.snapshot().state).toBe('working');
+  });
+
   it('does not let a stale Cursor approval history line hide a working spinner', async () => {
     const term = tracker('cursor-agent', 100, 30);
     await show(term, [
@@ -457,10 +529,15 @@ describe('fixture replays', () => {
   }, 20_000);
 
   it('follows the cursor trust dialog into a turn and exit 0', async () => {
-    const { samples, term } = await replay('cursor1-trust-linux.stream.log', 'cursor-agent', 100, 30);
-    const first = samples.find(sample => sample.marker === 'cursor-starting-trust') ?? samples[0];
+    const { samples, seq, term } = await replay('cursor1-trust-linux.stream.log', 'cursor-agent', 100, 30);
+    const first = samples.find(sample => sample.detail === 'workspace_trust') ?? samples[0];
     expect(first).toMatchObject({ state: 'starting', detail: 'workspace_trust', marker: 'cursor-starting-trust' });
-    expect(samples.some(sample => sample.state === 'working')).toBe(true);
+    const composer = samples.findIndex(sample => sample.state !== 'starting');
+    expect(composer).toBeGreaterThan(0);
+    expect(samples[composer]).toMatchObject({ state: 'idle' });
+    expect(samples.slice(composer).some(sample => sample.state === 'starting')).toBe(false);
+    expect(collapsed(seq)).toEqual(['starting', 'idle', 'working', 'exited']);
+    expect(samples.some(sample => sample.state === 'working' && sample.marker === 'cursor-working')).toBe(true);
     expect(term.snapshot()).toMatchObject({ state: 'exited', exitCode: 0 });
   }, 20_000);
 

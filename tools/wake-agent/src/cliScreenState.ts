@@ -117,6 +117,8 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'codex-starting-trust',
         state: 'starting',
         any: [/Trust this folder\?/],
+        // A leftover trust line must not beat the composer or a running turn.
+        none: [/Ask Codex to do anything/, /Working \(/],
         detail: 'workspace_trust',
         verified: 'linux',
       },
@@ -124,6 +126,8 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'codex-starting-update',
         state: 'starting',
         any: [/Update available/, /Update now/, /enter continue · esc skip/],
+        // The "Update available!" banner stays on the composer after the dialog.
+        none: [/Ask Codex to do anything/, /Working \(/],
         detail: 'update_prompt',
         verified: 'windows',
       },
@@ -170,6 +174,13 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'cursor-starting-trust',
         state: 'starting',
         any: [/Workspace Trust Required/, /Trusting workspace/],
+        // The trust box stays in the viewport after the user trusts. Any
+        // composer line (placeholder, typed text, or ctrl+c) means it is stale.
+        none: [
+          /→ (?:Plan, search, build anything|Add a follow-up)/,
+          /ctrl\+c to stop/,
+          /→ /,
+        ],
         detail: 'workspace_trust',
         verified: 'linux',
       },
@@ -240,6 +251,8 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         id: 'agy-starting-trust',
         state: 'starting',
         any: [/Do you trust the contents of this project\?/, /Accessing workspace:/],
+        // Live dialog options are "> Yes, ...", not a prompt between rules.
+        none: [/\? for shortcuts/, /─{8,}\n>[^\n]*\n─{8,}/],
         detail: 'workspace_trust',
         verified: 'linux',
       },
