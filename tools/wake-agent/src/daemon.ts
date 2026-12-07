@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { ensureAgyMcpAllow, ensureAgyStdioMcp, ensureAgyTrustedWorkspace, preservedAgyBaseUrl } from './agyTrust.js';
 import type { LauncherAdapter } from './adapter.js';
 import type { CredentialStore } from './credstore.js';
+import type { ScreenSnapshot } from './cliScreenState.js';
 import { nextWait } from './interval.js';
 import { joinRoomOverMcp, leaveRoomOverMcp, type RoomJoin, type RoomLeave } from './mcpJoin.js';
 import { firstRunPrompt, reuseWakePrompt, wakePrompt } from './prompt.js';
@@ -144,6 +145,12 @@ export interface WakeDaemonOptions {
    * (caller falls back to stop+codex resume).
    */
   writeSeatStdin?: (seatId: string, data: string) => boolean;
+  /**
+   * Current classified screen of this seat's PTY. Used to avoid typing a wake
+   * prompt into a busy / approval / menu screen. Omitted or returning
+   * undefined keeps the old behavior (inject).
+   */
+  readSeatState?: (seatId: string) => ScreenSnapshot | undefined;
   /**
    * HostLocal terminal. embedded = in-app PTY on Linux and Windows.
    * system = visible console. Both submit the first Cursor prompt; only the
@@ -414,6 +421,19 @@ export function cursorFirstSubmit(input: {
   return 'argv';
 }
 
+/**
+ * Pure. True when it is safe to type a wake prompt into this screen.
+ * idle (without detail=menu) and turn_done are safe. working, awaiting_approval,
+ * starting (login / workspace_trust / update_prompt), idle+menu, unknown and
+ * exited / crashed are not. No snapshot means "do not block" (old behavior).
+ */
+export function canInjectWake(snapshot: ScreenSnapshot | undefined): boolean {
+  if (!snapshot) return true;
+  if (snapshot.state === 'turn_done') return true;
+  if (snapshot.state === 'idle') return snapshot.detail !== 'menu';
+  return false;
+}
+
 export class WakeDaemon {
   private polling = false;
   private stopped = false;
@@ -522,6 +542,10 @@ export class WakeDaemon {
             await this.merge(seat, remote);
             continue;
           }
+          if (this.deferForScreen(seat, remote)) {
+            graceDeferred = true;
+            continue;
+          }
           await this.failStaleInFlight(seat, remote);
           view = {
             ...remote,
@@ -534,6 +558,10 @@ export class WakeDaemon {
         }
         if (!view.pending.length) continue;
         if (this.deferForLiveListen(seat, view)) {
+          graceDeferred = true;
+          continue;
+        }
+        if (this.deferForScreen(seat, view)) {
           graceDeferred = true;
           continue;
         }
@@ -1026,6 +1054,25 @@ export class WakeDaemon {
       this.logLine(`[wake] defer live-listen at=${new Date(now).toISOString()} roomCode=${seat.code} seatId=${seat.seatId} wakeRunId=${seat.wakeRunId} pending=${remote.pending.length} graceMs=${grace}`);
     }
     return !mature;
+  }
+
+  /**
+   * Screen guard for wake injection. True = leave the events PENDING this
+   * round: no claim, no resume_failed, no kill. exited / crashed screens, a
+   * dead process, a missing PTY writer, or a missing snapshot do not defer, so
+   * the existing inject / stop+resume path is unchanged.
+   */
+  private deferForScreen(seat: SeatRecord, remote: WakeSeatView): boolean {
+    const read = this.options.readSeatState;
+    if (!read || !this.options.writeSeatStdin) return false;
+    if (seat.status !== 'running' || !seat.pid || !this.options.inspect(seat.pid).alive) return false;
+    if (!remote.pending.length) return false;
+    let snapshot: ScreenSnapshot | undefined;
+    try { snapshot = read(seat.seatId); } catch { snapshot = undefined; }
+    if (!snapshot || snapshot.state === 'exited' || snapshot.state === 'crashed') return false;
+    if (canInjectWake(snapshot)) return false;
+    this.logLine(`[wake] defer screen-busy roomCode=${seat.code} seatId=${seat.seatId} state=${snapshot.state} detail=${snapshot.detail ?? 'none'} pending=${remote.pending.length}`);
+    return true;
   }
 
   /**

@@ -16,7 +16,7 @@ import { DaemonLog } from './log.js';
 import { pairComplete, pairWithLogin, serverOrigin, unpair, deviceCredentialKey } from './pairing.js';
 import { pairedServerUrl } from './mcpconfig.js';
 import { SecretRegistry } from './redact.js';
-import { getPtySession } from './pty.js';
+import { getPtySession, getSeatState } from './pty.js';
 import { setSeatStateLogger } from './cliScreenState.js';
 import { inspectProcess, readState, writeState } from './state.js';
 import { defaultRoomsDir } from './seatFiles.js';
@@ -264,6 +264,7 @@ async function runDaemonLocked(statePath: string, mode: {
       if (!session) return undefined;
       return { cols: session.cols, rows: session.rows };
     },
+    readSeatState: seatId => getSeatState(seatId),
     writeSeatStdin: (seatId, data) => {
       const session = getPtySession(seatId);
       if (!session) {
