@@ -7,7 +7,7 @@ export const CLAIM_LEASE_MS = 60_000;
 export const ACK_LEASE_MS = 180_000;
 export const MAX_WAIT_MS = 86_400_000;
 /** How long an ACKED wake may wait for a real room reply before it is re-issued. */
-export const ACK_REPLY_TIMEOUT_MS = 300_000;
+export const ACK_REPLY_TIMEOUT_MS = 900_000;
 export type WakeState = 'PENDING' | 'CLAIMED' | 'WAITING_ACK' | 'ACKED' | 'SUCCEEDED' | 'FAILED' | 'EXPIRED' | 'CANCELLED';
 export type FailureReason = 'messages_trimmed' | 'room_expired' | 'attempts_exhausted' | 'launcher_unavailable' | 'acked_no_reply';
 export interface SeatRef { roomInstanceId: string; seatId: string }

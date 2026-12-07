@@ -61,7 +61,7 @@ export interface WakeServiceOptions {
   ids?: () => string;
   /** Server override for the daemon's poll interval. Overloaded deployments lengthen this. */
   nextPollMs?: number;
-  /** How long ACKED events may wait for a real reply. Defaults to WAKE_ACK_REPLY_MS or 5 minutes. */
+  /** How long ACKED events may wait for a real reply. Defaults to WAKE_ACK_REPLY_MS or 15 minutes. */
   ackReplyTimeoutMs?: number;
 }
 

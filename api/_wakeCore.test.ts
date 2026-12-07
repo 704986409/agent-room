@@ -161,6 +161,7 @@ describe('acked awaiting reply', () => {
     for (const text of ['M013-ORPHAN-AGY-OK', 'Got it. M013-ORPHAN-AGY-OK', 'done with the task', '']) {
       expect(isShortWakeAck(text)).toBe(false);
     }
+    expect(ACK_REPLY_TIMEOUT_MS).toBe(15 * 60_000);
     expect(parseAckReplyTimeoutMs(undefined)).toBe(ACK_REPLY_TIMEOUT_MS);
     expect(parseAckReplyTimeoutMs('600000')).toBe(600_000);
     expect(parseAckReplyTimeoutMs('500')).toBe(ACK_REPLY_TIMEOUT_MS);
