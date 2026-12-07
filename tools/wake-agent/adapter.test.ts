@@ -63,7 +63,10 @@ describe('interactive launcher adapters', () => {
     codexSpawn.calls.length = 0;
     await codex.resume({ ...opts, model: 'gpt-6-luna', sessionId: '11111111-1111-4111-8111-111111111111' });
     expect(codexSpawn.calls[0]!.args).toEqual(['resume', '11111111-1111-4111-8111-111111111111', '-m', 'gpt-6-luna', '-c', CODEX_SUPPRESS_UNSTABLE_FEATURES_WARNING, ...CODEX_MANAGED_MCP_NAMES.flatMap(name => ['-c', codexMcpApprovalArg(name)]), 'hello room']);
-    await expect(codex.launch({ ...opts, model: 'gpt-4' })).rejects.toThrow('model_not_allowed');
+    await codex.launch({ ...opts, model: 'gpt-4' });
+    expect(codexSpawn.calls[1]!.args.slice(0, 2)).toEqual(['-m', 'gpt-4']);
+    await expect(codex.launch({ ...opts, model: 'gpt-4 bad' })).rejects.toThrow('model_not_allowed');
+    await expect(codex.resume({ ...opts, model: '-gpt-4', sessionId: '11111111-1111-4111-8111-111111111111' })).rejects.toThrow('model_not_allowed');
 
     const cursorSpawn = fake();
     const cursor = createCursorAdapter(cursorSpawn, {
@@ -78,7 +81,9 @@ describe('interactive launcher adapters', () => {
     await cursor.resume({ ...opts, model: 'grok-4.7', sessionId: '22222222-2222-4222-8222-222222222222' });
     expect(cursorSpawn.calls[1]!.args).toContain('--resume');
     expect(cursorSpawn.calls[1]!.args).toContain('grok-4.7');
-    await expect(cursor.launch({ ...opts, model: 'gpt-6-sol' })).rejects.toThrow('model_not_allowed');
+    expect((await cursor.launch({ ...opts, model: 'gpt-6-sol' })).sessionId).toBe('22222222-2222-4222-8222-222222222222');
+    expect(cursorSpawn.calls.at(-1)!.args).toContain('gpt-6-sol');
+    await expect(cursor.launch({ ...opts, model: 'gpt-6-sol;x' })).rejects.toThrow('model_not_allowed');
 
     const agySpawn = fake();
     const agy = createAgyAdapter(agySpawn, {
@@ -95,6 +100,46 @@ describe('interactive launcher adapters', () => {
     expect(claude.launchArgv('claude-opus', 'hello room')).toEqual(['--model', 'claude-opus', 'hello room']);
     expect(claude.resumeArgv('44444444-4444-4444-8444-444444444444', 'claude-opus', 'hello room')).toContain('--resume');
     await expect(claude.launch({ ...opts, model: 'claude-opus' })).rejects.toThrow('model_not_allowed');
+    await expect(claude.resume({ ...opts, model: 'claude-opus', sessionId: '44444444-4444-4444-8444-444444444444' })).rejects.toThrow('model_not_allowed');
+  });
+
+  it('resumes safe models that are not on the hardcoded fallback and rejects unsafe tokens', async () => {
+    const cursorSpawn = fake();
+    const cursor = createCursorAdapter(cursorSpawn, {
+      directSpawn: true,
+      createChat: async () => '22222222-2222-4222-8222-222222222222',
+    });
+    const sessionId = '22222222-2222-4222-8222-222222222222';
+    cursor.setModels(['grok-4.7-high']);
+    await cursor.resume({ ...opts, model: 'auto', sessionId });
+    expect(cursorSpawn.calls.at(-1)!.args).toEqual(['--resume', sessionId, '--model', 'auto', '--trust', '--approve-mcps', 'hello room']);
+    for (const model of ['grok-4.5', 'gpt-5.3-codex'] as const) {
+      await cursor.launch({ ...opts, model });
+      await cursor.resume({ ...opts, model, sessionId });
+      expect(cursorSpawn.calls.at(-2)!.args).toContain(model);
+      expect(cursorSpawn.calls.at(-1)!.args).toContain(model);
+    }
+    for (const model of ['grok 4.5', 'grok;4.5', '-auto', 'a'.repeat(129)]) {
+      await expect(cursor.launch({ ...opts, model })).rejects.toThrow('model_not_allowed');
+      await expect(cursor.resume({ ...opts, model, sessionId })).rejects.toThrow('model_not_allowed');
+    }
+    expect(cursorSpawn.calls).toHaveLength(5);
+
+    const agySpawn = fake();
+    const agy = createAgyAdapter(agySpawn, {
+      directSpawn: true,
+      waitAgyConversation: async () => '33333333-3333-4333-8333-333333333333',
+    });
+    const agySession = '33333333-3333-4333-8333-333333333333';
+    await agy.launch({ ...opts, model: 'gemini-4-neon-high' });
+    await agy.resume({ ...opts, model: 'gemini-4-neon-high', sessionId: agySession });
+    expect(agySpawn.calls[0]!.args).toContain('gemini-4-neon-high');
+    expect(agySpawn.calls[1]!.args).toEqual(['-i', 'hello room', '--model', 'gemini-4-neon-high', '--conversation', agySession]);
+    for (const model of ['gemini 4', 'gemini;4', '-gemini-4-neon-high']) {
+      await expect(agy.launch({ ...opts, model })).rejects.toThrow('model_not_allowed');
+      await expect(agy.resume({ ...opts, model, sessionId: agySession })).rejects.toThrow('model_not_allowed');
+    }
+    expect(agySpawn.calls).toHaveLength(2);
   });
 
   it('rejects unsafe flags before spawn', async () => {

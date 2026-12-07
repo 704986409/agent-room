@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, open, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureAgyMcpAllow, ensureAgyStdioMcp, ensureAgyTrustedWorkspace, preservedAgyBaseUrl } from './agyTrust.js';
-import type { LauncherAdapter } from './adapter.js';
+import { assertAllowedModel, type LauncherAdapter } from './adapter.js';
 import type { CredentialStore } from './credstore.js';
 import type { ScreenSnapshot } from './cliScreenState.js';
 import { nextWait } from './interval.js';
@@ -688,7 +688,7 @@ export class WakeDaemon {
 
   async startAgent(input: StartAgentInput): Promise<SeatRecord> {
     const adapter = this.adapter(input.adapterId);
-    if (!adapter.models.includes(input.model)) throw new Error('model_not_allowed');
+    assertAllowedModel(adapter.models, input.model);
     this.logLine(`[host] start roomCode=${input.code} adapter=${input.adapterId}`);
     const join = this.options.joinRoom ?? joinRoomOverMcp;
     const leave = this.options.leaveRoom ?? leaveRoomOverMcp;

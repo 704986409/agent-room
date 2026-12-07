@@ -1645,6 +1645,62 @@ describe('state file round trip', () => {
   });
 });
 
+describe('model validation on start and resume', () => {
+  it('accepts cursor model auto on start and resumes an idle seat with that model', async () => {
+    const child = spawner([]);
+    const sessionId = '22222222-2222-4222-8222-222222222222';
+    const daemon = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['cursor-agent', createCursorAdapter(child, {
+        directSpawn: true,
+        createChat: async () => sessionId,
+      })]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: true, cmdline: 'cursor-agent' }),
+      server: 'http://127.0.0.1:9',
+      joinRoom: async () => ({ seatKey: 'super-secret-key', cursor: 0, name: 'cursor-a' }),
+    });
+    const seat = await daemon.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'cursor-a',
+      cwd: '/work', adapterId: 'cursor-agent', model: 'auto',
+    });
+    expect(seat.model).toBe('auto');
+    expect(child.calls[0]!.args).toContain('--model');
+    expect(child.calls[0]!.args).toContain('auto');
+
+    let joined = 0;
+    const blocked = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['cursor-agent', createCursorAdapter(spawner([]), { directSpawn: true })]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      server: 'http://127.0.0.1:9',
+      joinRoom: async () => { joined += 1; return { seatKey: 'k', cursor: 0, name: 'cursor-a' }; },
+    });
+    await expect(blocked.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'cursor-a',
+      cwd: '/work', adapterId: 'cursor-agent', model: '-auto',
+    })).rejects.toThrow('model_not_allowed');
+    expect(joined).toBe(0);
+
+    const resumeChild = spawner([]);
+    const resume = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['cursor-agent', createCursorAdapter(resumeChild, { directSpawn: true })]]),
+      state: { seats: [{ seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'cursor-a', adapterId: 'cursor-agent', model: 'auto', sessionId, cwd: '/work', status: 'idle' }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+    });
+    await resume.tick();
+    expect(resumeChild.calls).toHaveLength(1);
+    expect(resumeChild.calls[0]!.args).toContain('--model');
+    expect(resumeChild.calls[0]!.args).toContain('auto');
+    expect(resume.seats[0]).toMatchObject({ status: 'running', model: 'auto', sessionId });
+  });
+});
+
 function screen(state: ScreenSnapshot['state'], detail?: string): ScreenSnapshot {
   return { state, since: '2026-12-04T00:00:00.000Z', adapterId: 'codex', ...(detail ? { detail } : {}) };
 }
