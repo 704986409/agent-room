@@ -1703,6 +1703,9 @@ describe('wake screen guard (M-009)', () => {
     expect(canInjectWake(screen('idle'))).toBe(true);
     expect(canInjectWake(screen('turn_done'))).toBe(true);
     expect(canInjectWake(screen('idle', 'menu'))).toBe(false);
+    // M-010: preview() collapses idle+menu to turn_done after a completed
+    // turn, so the menu detail must block injection for turn_done too.
+    expect(canInjectWake(screen('turn_done', 'menu'))).toBe(false);
     expect(canInjectWake(screen('working'))).toBe(false);
     expect(canInjectWake(screen('awaiting_approval', 'permission'))).toBe(false);
     expect(canInjectWake(screen('starting'))).toBe(false);
@@ -1721,6 +1724,7 @@ describe('wake screen guard (M-009)', () => {
     ['starting/workspace_trust', screen('starting', 'workspace_trust')],
     ['starting/update_prompt', screen('starting', 'update_prompt')],
     ['idle/menu', screen('idle', 'menu')],
+    ['turn_done/menu', screen('turn_done', 'menu')],
     ['unknown', screen('unknown')],
   ];
   for (const [label, blockedScreen] of blocked) {

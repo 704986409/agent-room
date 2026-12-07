@@ -423,14 +423,18 @@ export function cursorFirstSubmit(input: {
 
 /**
  * Pure. True when it is safe to type a wake prompt into this screen.
- * idle (without detail=menu) and turn_done are safe. working, awaiting_approval,
- * starting (login / workspace_trust / update_prompt), idle+menu, unknown and
- * exited / crashed are not. No snapshot means "do not block" (old behavior).
+ * idle and turn_done are safe, unless detail=menu. working, awaiting_approval,
+ * starting (login / workspace_trust / update_prompt), idle+menu, turn_done+menu,
+ * unknown and exited / crashed are not. No snapshot means "do not block" (old behavior).
  */
 export function canInjectWake(snapshot: ScreenSnapshot | undefined): boolean {
   if (!snapshot) return true;
+  // A menu is open: typing would land in the menu / composer, whatever the
+  // underlying state is. preview() collapses idle+menu to turn_done after a
+  // completed turn, so the detail must be checked before the state.
+  if (snapshot.detail === 'menu') return false;
   if (snapshot.state === 'turn_done') return true;
-  if (snapshot.state === 'idle') return snapshot.detail !== 'menu';
+  if (snapshot.state === 'idle') return true;
   return false;
 }
 
