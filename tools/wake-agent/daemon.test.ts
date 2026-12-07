@@ -1653,6 +1653,7 @@ describe('wake screen guard (M-009)', () => {
   async function guardedDaemon(input: {
     snapshot: () => ScreenSnapshot | undefined;
     provideReader?: boolean;
+    provideWriter?: boolean;
     wakeRunId?: string;
     withInFlight?: boolean;
     now?: () => number;
@@ -1691,7 +1692,7 @@ describe('wake screen guard (M-009)', () => {
       stopProcess: pid => { stopped.push(pid); },
       credentials: creds,
       injectEnterDelayMs: 0,
-      writeSeatStdin: (_seatId, data) => { writes.push(data); return true; },
+      ...(input.provideWriter === false ? {} : { writeSeatStdin: (_seatId, data) => { writes.push(data); return true; } }),
       ...(input.provideReader === false ? {} : { readSeatState: () => input.snapshot() }),
     });
     return { daemon, surface, child, stopped, writes };
@@ -1796,5 +1797,83 @@ describe('wake screen guard (M-009)', () => {
     expect(writes).toEqual([]);
     expect(child.calls).toHaveLength(1);
     expect(child.calls[0]!.args[0]).toBe('resume');
+  });
+
+  it('fails an orphan inFlight once, never renews it, and re-injects the event', async () => {
+    const { daemon, surface, stopped, writes } = await guardedDaemon({
+      snapshot: () => screen('idle'), withInFlight: true,
+    });
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(surface.calls).not.toContain('renew');
+    expect(surface.calls).toContain('resume_started');
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+    expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1' });
+    // Second tick: the re-claimed run is live now, so the old claim is
+    // renewed (not failed again) and the new pending merges into it.
+    surface.calls.length = 0;
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(0);
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).toContain('claim:wr_1');
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+  });
+
+  it('does not fail an orphan while the screen is busy, then fails it once idle', async () => {
+    let current: ScreenSnapshot = screen('working');
+    const { daemon, surface, stopped, writes } = await guardedDaemon({
+      snapshot: () => current, withInFlight: true,
+    });
+    await daemon.tick();
+    expect(surface.calls).not.toContain('resume_failed');
+    expect(surface.calls).not.toContain('renew');
+    expect(surface.calls.filter(call => call.startsWith('claim'))).toEqual([]);
+    expect(writes).toEqual([]);
+    expect(stopped).toEqual([]);
+    expect(daemon.waitMs).toBe(1_000);
+    current = screen('idle');
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+  });
+
+  it('never fails a live run: a valid wakeRunId in listen is renewed and merged', async () => {
+    const { daemon, surface, stopped, writes } = await guardedDaemon({
+      snapshot: () => screen('idle'), wakeRunId: 'wr_1', withInFlight: true,
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).toContain('claim:wr_1');
+    expect(surface.calls).not.toContain('resume_failed');
+    expect(writes).toEqual([]);
+    expect(stopped).toEqual([]);
+    expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1' });
+  });
+
+  it('fails an orphan on a dead seat without a screen gate, then resumes fresh', async () => {
+    const { daemon, surface, child, stopped, writes } = await guardedDaemon({
+      snapshot: () => screen('working'), withInFlight: true, alive: false,
+    });
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(surface.calls).not.toContain('renew');
+    expect(writes).toEqual([]);
+    expect(child.calls).toHaveLength(1);
+    expect(child.calls[0]!.args[0]).toBe('resume');
+    expect(stopped).toEqual([]);
+  });
+
+  it('keeps renewing an orphan when a running seat has no writer (no kill from the fix)', async () => {
+    const { daemon, surface } = await guardedDaemon({
+      snapshot: () => screen('idle'), withInFlight: true, provideWriter: false,
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).not.toContain('resume_failed');
+    // The existing no-writer stop+resume path still handles the seat; the
+    // orphan fix itself neither fails the claim nor changes that path.
   });
 });

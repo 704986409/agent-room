@@ -852,3 +852,119 @@ describe('cursor model picker', () => {
     });
   });
 });
+
+describe('cursor approval and model menu (M-010)', () => {
+  // Minimal samples from the live VPS screens (2026-12-05, Cursor Agent
+  // v2026.12.02-8b70b6c). The approval block and the /model autocomplete
+  // dropdown were both misread as turn_done before this fix.
+  const approvalBlock = [
+    'Approval 1 of 3',
+    '',
+    '● Web Search: PostgreSQL 17 latest release notes 2026',
+    '',
+    'Allow this web search?',
+    '→ Allow search (y)',
+    '  Run Everything (shift+tab)',
+    '  Skip (esc or n)',
+    '',
+    '←/→ to switch approval',
+  ].join('\r\n');
+
+  it('reads the live web-search approval as awaiting_approval', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, approvalBlock);
+    expect(term.snapshot()).toMatchObject({
+      state: 'awaiting_approval',
+      detail: 'permission',
+      marker: { id: 'cursor-approval-search' },
+    });
+  });
+
+  it('reads the approval as awaiting_approval even after a completed turn', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, '  ⠘⠣ Working\r\n  → Add a follow-up      ctrl+c to stop\r\n');
+    expect(term.snapshot().state).toBe('working');
+    await show(term, '\x1b[2J\x1b[H  → Add a follow-up\r\n');
+    expect(term.snapshot().state).toBe('turn_done');
+    await show(term, approvalBlock);
+    expect(term.snapshot()).toMatchObject({
+      state: 'awaiting_approval',
+      detail: 'permission',
+      marker: { id: 'cursor-approval-search' },
+    });
+  });
+
+  it('reads a batch approval by its header plus Skip option', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, [
+      'Approval 1 of 2',
+      '● Web Search: MySQL 9 latest release notes 2026',
+      '→ Allow search (y)',
+      '  Run Everything (shift+tab)',
+      '  Skip (esc or n)',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({
+      state: 'awaiting_approval',
+      detail: 'permission',
+      marker: { id: 'cursor-approval-batch' },
+    });
+  });
+
+  it('does not treat a quoted Approval header in normal output as approval', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, [
+      'Summary: Approval 1 of 3 requests were approved yesterday.',
+      '→ Add a follow-up',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({
+      state: 'idle',
+      marker: { id: 'cursor-idle-followup' },
+    });
+    expect(term.snapshot().detail).toBeUndefined();
+  });
+
+  it('reads the /model autocomplete dropdown as idle menu', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, [
+      '→ /model',
+      '→ /model [filter]    Select model (Tab to edit)',
+      '  /multi-model-review  Pick models (structured question or inline), then parallel Task…',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({
+      state: 'idle',
+      detail: 'menu',
+      marker: { id: 'cursor-idle-model-menu' },
+    });
+  });
+
+  it('keeps turn_done with menu detail when the dropdown opens after a completed turn', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, '  ⠘⠣ Working\r\n  → Add a follow-up      ctrl+c to stop\r\n');
+    expect(term.snapshot().state).toBe('working');
+    await show(term, '\x1b[2J\x1b[H  → Add a follow-up\r\n');
+    expect(term.snapshot().state).toBe('turn_done');
+    await show(term, [
+      '→ /model',
+      '→ /model [filter]    Select model (Tab to edit)',
+      '  /multi-model-review  Pick models (structured question or inline), then parallel Task…',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({
+      state: 'turn_done',
+      detail: 'menu',
+      marker: { id: 'cursor-idle-model-menu' },
+    });
+  });
+
+  it('does not treat a quoted /model usage line as a menu', async () => {
+    const term = tracker('cursor-agent', 100, 30);
+    await show(term, [
+      'Run /model [filter] to switch models.',
+      '→ Add a follow-up',
+    ].join('\r\n'));
+    expect(term.snapshot()).toMatchObject({
+      state: 'idle',
+      marker: { id: 'cursor-idle-followup' },
+    });
+    expect(term.snapshot().detail).toBeUndefined();
+  });
+});

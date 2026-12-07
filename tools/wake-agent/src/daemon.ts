@@ -459,6 +459,8 @@ export class WakeDaemon {
   private readonly cursorFirstPromptSent = new Set<string>();
   private readonly cursorFirstSubmitJobs = new Map<string, Promise<void>>();
   private readonly cursorFirstSubmitNoted = new Set<string>();
+  /** Orphan inFlight claimIds already failed once — never fail the same one twice. */
+  private readonly orphanFailed = new Set<string>();
   /** While deferring for live-listen grace, poll again soon instead of the busy floor. */
   private static readonly GRACE_BUSY_WAIT_MS = 1_000;
 
@@ -521,7 +523,22 @@ export class WakeDaemon {
         if (remote.status !== 'active') continue;
         this.noticeSleep(seat, remote);
         const claimIds = remote.inFlight.map(event => event.claimId).filter((id): id is string => !!id);
-        if (claimIds.length) await this.options.api.renew({ claimIds });
+        // Prune failed-once orphans that are no longer inFlight (a rolled-back
+        // event gets a new claimId when re-claimed, so this cannot re-fail).
+        for (const id of [...this.orphanFailed]) if (!claimIds.includes(id)) this.orphanFailed.delete(id);
+        // An inFlight claim is live only while the daemon still holds the
+        // matching wakeRunId. Renewing an orphan would extend its WAITING_ACK
+        // lease forever, so a later claim without wakeRunId is refused with
+        // run_active and the event stays pending forever. Fail each orphan
+        // once instead so its event returns to pending for a normal re-inject.
+        let orphanFailed = false;
+        if (seat.wakeRunId) {
+          if (claimIds.length) await this.options.api.renew({ claimIds });
+        } else if (claimIds.length) {
+          const outcome = await this.failOrphanInFlight(seat, claimIds);
+          orphanFailed = outcome === 'failed';
+          if (outcome === 'keep') await this.options.api.renew({ claimIds });
+        }
         if (remote.pending.length || remote.inFlight.length) busy = true;
         if (this.options.heartbeat?.blocks(seat)) continue;
         this.observeProcess(seat);
@@ -535,6 +552,16 @@ export class WakeDaemon {
         // - new pending past grace: fail stale claims and stop+resume so a
         //   cold / mid-turn CLI that never acks still gets the wake prompt.
         let view = remote;
+        if (orphanFailed) {
+          view = {
+            ...remote,
+            pending: [
+              ...remote.pending,
+              ...remote.inFlight.map(event => ({ eventId: event.eventId })),
+            ],
+            inFlight: [],
+          };
+        }
         if (seat.status === 'running' && seat.wakeRunId && remote.inFlight.length) {
           if (!remote.pending.length) continue;
           if (this.deferForLiveListen(seat, remote)) {
@@ -1388,6 +1415,35 @@ export class WakeDaemon {
     if (claims.length) await this.options.api.progress({ claims });
     seat.wakeRunId = undefined;
     this.claimsBySeat.delete(seat.seatId);
+  }
+
+  /**
+   * Fail orphan inFlight claims (no local wakeRunId) once each so their events
+   * return to pending. Returns 'failed' when at least one claim was failed,
+   * 'deferred' when nothing was done (already failed, or the screen is busy —
+   * a listen ack may still be in flight, so leave the orphan alone and let
+   * its lease expire server-side), and 'keep' when a running seat has no PTY
+   * writer: a successful re-claim must be injectable, otherwise
+   * tryInjectWake returns false and the caller would stop+resume the live
+   * process, so the current renew behaviour is kept instead. A dead seat is
+   * failed without a screen gate; the resume path claims fresh.
+   */
+  private async failOrphanInFlight(seat: SeatRecord, claimIds: string[]): Promise<'failed' | 'deferred' | 'keep'> {
+    const fresh = claimIds.filter(id => !this.orphanFailed.has(id));
+    if (!fresh.length) return 'deferred';
+    if (seat.status === 'running' && seat.pid && this.options.inspect(seat.pid).alive) {
+      if (!this.options.writeSeatStdin) return 'keep';
+      const read = this.options.readSeatState;
+      if (read) {
+        let snapshot: ScreenSnapshot | undefined;
+        try { snapshot = read(seat.seatId); } catch { snapshot = undefined; }
+        if (snapshot && !canInjectWake(snapshot)) return 'deferred';
+      }
+    }
+    for (const id of fresh) this.orphanFailed.add(id);
+    await this.options.api.progress({ claims: fresh.map(claimId => ({ claimId, status: 'resume_failed' as const })) });
+    this.logLine(`[wake] fail orphan inFlight roomCode=${seat.code} seatId=${seat.seatId} claimIds=${fresh.join(',')}`);
+    return 'failed';
   }
 
   /** The seat's process is already up. Claim into one run and do not spawn another. */
