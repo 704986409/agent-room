@@ -89,7 +89,8 @@ export class WakeService {
   }
   private async settleReplies(binding: WakeBinding, seat: { roomInstanceId: string; seatId: string }, events: readonly WakeEvent[], now: number): Promise<WakeEvent[]> {
     if (!events.some(awaitingReply)) return [...events];
-    const snapshot = await this.store.loadMessages(binding.code, 0);
+    const from = Math.min(...events.filter(awaitingReply).map(e => e.sourceMessageIndex ?? 0));
+    const snapshot = await this.store.loadMessages(binding.code, Math.max(0, from));
     if (!snapshot) return [...events];
     await this.store.applySeatReplies({ roomInstanceId: seat.roomInstanceId, seatId: seat.seatId, name: binding.name },
       snapshot.messages.map(row => row.message), now);

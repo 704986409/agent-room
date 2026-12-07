@@ -55,13 +55,26 @@ export function parseAckReplyTimeoutMs(raw?: string): number {
   return Math.floor(n);
 }
 
+const stripPunct = (t: string): string => t.trim().toLowerCase().replace(/^[\p{P}\s]+|[\p{P}\s]+$/gu, '');
+
+/** True when the text is just a word the trigger itself asked for ("reply with the single word OK"). */
+function echoesTrigger(text: string, preview?: string): boolean {
+  if (!preview) return false;
+  const word = stripPunct(text);
+  if (!word) return false;
+  if (preview.toLowerCase().split(/\s+/).some(token => stripPunct(token) === word)) return true;
+  return /[^\x00-\x7f]/.test(word) && preview.toLowerCase().includes(word);
+}
+
 /**
  * A brief acknowledgement such as "Got it." or "收到，我看一下" is not a real
  * reply. Anything longer, or anything that does not match this pattern, is.
+ * A short text that the trigger asked for verbatim is a real reply.
  */
-export function isShortWakeAck(text: string): boolean {
+export function isShortWakeAck(text: string, preview?: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 40) return false;
+  if (echoesTrigger(trimmed, preview)) return false;
   return /^(got it\.?|on it\.?|ok(ay)?\.?|roger\.?|will do\.?|acknowledged\.?|收到(，我看一下)?|好的?|嗯+|了解|明白|在|看一下)[。.!！]*$/iu.test(trimmed);
 }
 export const sameSeat = (a: SeatRef, b: SeatRef): boolean => a.roomInstanceId === b.roomInstanceId && a.seatId === b.seatId;
@@ -119,7 +132,8 @@ function clearClaim(e: WakeEvent): WakeEvent {
 }
 function rollback(e: WakeEvent, now: number, reason?: FailureReason): WakeEvent {
   const attempts = e.attempts + 1;
-  return { ...clearClaim(e), attempts, updatedAt: now, state: attempts >= MAX_ATTEMPTS ? 'FAILED' : 'PENDING',
+  const { shortAckCount: _shortAckCount, ...rest } = clearClaim(e);
+  return { ...rest, attempts, updatedAt: now, state: attempts >= MAX_ATTEMPTS ? 'FAILED' : 'PENDING',
     ...(attempts >= MAX_ATTEMPTS ? { reason: reason ?? 'attempts_exhausted' } : {}) };
 }
 /** Pure reducer. null means conflict/no change; persistence must CAS the entire snapshot. */
@@ -146,7 +160,7 @@ export function transition(e: WakeEvent, action: WakeAction, now: number): WakeE
   if (action.kind === 'reply') {
     const ackedAt = e.ackedAt ?? e.receipt?.ackedAt;
     if (ackedAt === undefined || action.postedAt < ackedAt || !action.text.trim()) return null;
-    if (isShortWakeAck(action.text) && (e.shortAckCount ?? 0) < 1) {
+    if (isShortWakeAck(action.text, e.preview) && (e.shortAckCount ?? 0) < 1) {
       return { ...e, shortAckCount: 1, updatedAt: now };
     }
     return { ...clearClaim(e), state: 'SUCCEEDED', updatedAt: now, retainUntil: now + MAX_WAIT_MS };
@@ -188,7 +202,8 @@ export function acknowledge(e: WakeEvent, seat: SeatRef, batch: ReadBatch, now: 
     || batch.since > e.sourceMessageIndex || e.sourceMessageIndex >= batch.cursor
     || !batch.delivered.some(m => m.index === e.sourceMessageIndex && m.message.id === e.sourceMessageId)) return null;
   if (batch.timeoutMs > 0 && (!Number.isSafeInteger(batch.listenEpoch) || batch.listenEpoch! <= 0)) return null;
-  return { ...clearClaim(e), state: 'ACKED', updatedAt: now, ackedAt: now, retainUntil: now + MAX_WAIT_MS,
+  const { shortAckCount: _shortAckCount, ...rest } = clearClaim(e);
+  return { ...rest, state: 'ACKED', updatedAt: now, ackedAt: now, retainUntil: now + MAX_WAIT_MS,
     receipt: { receiptKind: batch.timeoutMs > 0 ? 'managed_listen' : 'managed_read', ackedAt: now,
       ...(batch.wakeRunId ? { wakeRunId: batch.wakeRunId } : {}),
       ...(batch.timeoutMs > 0 ? { listenEpoch: batch.listenEpoch } : {}) } };

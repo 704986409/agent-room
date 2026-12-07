@@ -176,6 +176,18 @@ describe('acked awaiting reply', () => {
     expect(transition(acked(), { kind: 'reply', text: 'M013-ORPHAN-AGY-OK', postedAt: 2_001 }, 2_001))
       .toMatchObject({ state: 'SUCCEEDED' });
   });
+  it('treats a short word the trigger asked for as a real reply, and resets the short-ack count per round', () => {
+    const asked = { ...acked(), preview: '@bot Reply in chat with the single word OK' };
+    expect(transition(asked, { kind: 'reply', text: 'OK', postedAt: 2_001 }, 2_001)?.state).toBe('SUCCEEDED');
+    expect(isShortWakeAck('OK', 'M013-ORPHAN-AGY: single word M013-ORPHAN-AGY-OK')).toBe(true);
+    const first = transition(acked(), { kind: 'reply', text: 'Got it.', postedAt: 2_001 }, 2_001)!;
+    const reissued = transition(first, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 1_000 }, 4_000)!;
+    expect(reissued.shortAckCount).toBeUndefined();
+    const second = transition(reissued, { ...claim, claimId: 'c2' }, 4_001)!;
+    const reacked = acknowledge(transition(second, { kind: 'resume_started', claimId: 'c2', deviceId: 'd' }, 4_002)!, seat, batch(), 4_003)!;
+    expect(reacked.shortAckCount).toBeUndefined();
+    expect(transition(reacked, { kind: 'reply', text: 'Got it.', postedAt: 4_004 }, 4_004)).toMatchObject({ state: 'ACKED', shortAckCount: 1 });
+  });
   it('does not re-issue before the timeout, while listening, or after a real reply', () => {
     const e = acked();
     expect(transition(e, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 5_000 }, 6_999)).toBeNull();
