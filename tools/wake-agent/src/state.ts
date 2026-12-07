@@ -17,6 +17,8 @@ export interface SeatRecord {
   pid?: number;
   status: SeatRuntime;
   wakeRunId?: string;
+  /** In-flight claim ids persisted so a restarted daemon can fail them if the agent is dead. */
+  claimIds?: string[];
   startedAt?: string;
   /** Absolute seat folder under rooms/<code>/… (AGENTS.md). Not a secret. */
   seatDir?: string;

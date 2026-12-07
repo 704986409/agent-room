@@ -106,6 +106,24 @@ export function rejectUnsafe(args: readonly string[]): void {
   });
 }
 
+/** Same charset as `parseCursorListModels` / `parseAgyModels` slugs. */
+const SAFE_MODEL_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+const MAX_MODEL_TOKEN_LENGTH = 128;
+
+/** Model strings are interpolated into CLI argv (`--model`, `-m`), so they must be a single safe token. */
+export function isSafeModelToken(model: string): boolean {
+  return model.length > 0 && model.length <= MAX_MODEL_TOKEN_LENGTH && SAFE_MODEL_TOKEN.test(model);
+}
+
+/**
+ * Shared create/resume spawn check. An empty effective list disables the adapter
+ * (Claude). Otherwise any safe token is allowed: hardcoded `models` arrays are
+ * Host UI fallbacks, not a product allowlist.
+ */
+export function assertAllowedModel(models: readonly string[], model: string): void {
+  if (models.length === 0 || !isSafeModelToken(model)) throw new Error('model_not_allowed');
+}
+
 export function sessionIdFromLines(buffer: string, pick: (value: unknown) => string | undefined): string | undefined {
   for (const part of buffer.split(/\r?\n/)) {
     const line = part.trim();
@@ -625,7 +643,7 @@ export class CliAdapter implements LauncherAdapter {
   }
 
   private assertModel(model: string): void {
-    if (!this.models.includes(model)) throw new Error('model_not_allowed');
+    assertAllowedModel(this.models, model);
   }
 }
 

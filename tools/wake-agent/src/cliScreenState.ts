@@ -169,6 +169,28 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         verified: 'linux',
       },
       {
+        // Live web-search approval (VPS 2026-12-05): the question line plus
+        // the "Allow search (y)" option. The "→ Allow search (y)" line
+        // otherwise falls through to the idle composer rule.
+        id: 'cursor-approval-search',
+        state: 'awaiting_approval',
+        all: [/Allow this web search\?/, /Allow search \(y\)/],
+        none: [/Sign in with your Cursor account/i, /Choose a sign-in method/],
+        detail: 'permission',
+        verified: 'windows',
+      },
+      {
+        // Batch approval with a different question line: the "Approval N of M"
+        // header plus the distinctive "Skip (esc or n)" option. The header
+        // alone is not enough — normal output could quote it.
+        id: 'cursor-approval-batch',
+        state: 'awaiting_approval',
+        all: [/Approval \d+ of \d+/, /Skip \(esc or n\)/],
+        none: [/Sign in with your Cursor account/i, /Choose a sign-in method/],
+        detail: 'permission',
+        verified: 'windows',
+      },
+      {
         id: 'cursor-working',
         state: 'working',
         all: [/ctrl\+c to stop/, /[\u2800-\u28FF]/],
@@ -204,6 +226,18 @@ export const CLI_SCREEN_RULES: Record<string, AdapterRules> = {
         all: [/Available models/, /Enter to select/],
         detail: 'menu',
         verified: 'linux',
+      },
+      {
+        // `/model` slash-command autocomplete (VPS 2026-12-05): the dropdown
+        // shows "/model [filter]  Select model (Tab to edit)". It has no
+        // "Available models" / "Enter to select", so the full-picker rule
+        // misses it and the "→ /model" line falls through to the idle
+        // composer rule. Must beat the composer idle rules.
+        id: 'cursor-idle-model-menu',
+        state: 'idle',
+        all: [/\/model \[filter\]/, /Select model/],
+        detail: 'menu',
+        verified: 'windows',
       },
       {
         id: 'cursor-idle-fresh',

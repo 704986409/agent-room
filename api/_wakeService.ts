@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Message, Participant, Room } from '@agent-room/shared';
+import { hasActiveListenLease, type Message, type Participant, type Room } from '@agent-room/shared';
 import { appendSystemMessage, type UpstashClient } from '@agent-room/upstash-client';
 import { MapDeviceAuthenticator, type DeviceAuthenticator } from './_wakeDevice.js';
 import {
@@ -7,7 +7,7 @@ import {
   readBinding, readPollSnapshot, revokeDevice, ROOM_REPLACE_SCRIPT, roomExpiresAt,
   visibleFailure, writeBinding, type WakeBinding,
 } from './_wakeBind.js';
-import { active, inFlight, readStart, verifySeat, type ManagedSeat, type WakeEvent } from './_wakeCore.js';
+import { active, awaitingReply, inFlight, parseAckReplyTimeoutMs, readStart, verifySeat, type ManagedSeat, type WakeEvent } from './_wakeCore.js';
 import { RedisWakeStore } from './_wakeRedis.js';
 import { managedWakeFacts } from './_agentWake.js';
 import { clearSeatWaking, markSeatWaking } from './_roomWaking.js';
@@ -61,6 +61,8 @@ export interface WakeServiceOptions {
   ids?: () => string;
   /** Server override for the daemon's poll interval. Overloaded deployments lengthen this. */
   nextPollMs?: number;
+  /** How long ACKED events may wait for a real reply. Defaults to WAKE_ACK_REPLY_MS or 15 minutes. */
+  ackReplyTimeoutMs?: number;
 }
 
 interface ClaimBody {
@@ -77,6 +79,23 @@ export class WakeService {
   }
 
   private now(): number { return this.options.now?.() ?? Date.now(); }
+  private ackReplyTimeoutMs(): number {
+    return this.options.ackReplyTimeoutMs ?? parseAckReplyTimeoutMs(process.env.WAKE_ACK_REPLY_MS);
+  }
+  private async seatListening(binding: WakeBinding, now: number): Promise<boolean> {
+    const room = await this.readRoom(binding.code);
+    const participant = room?.participants.find(p => p.seatId === binding.seatId);
+    return participant ? hasActiveListenLease(participant, now) : false;
+  }
+  private async settleReplies(binding: WakeBinding, seat: { roomInstanceId: string; seatId: string }, events: readonly WakeEvent[], now: number): Promise<WakeEvent[]> {
+    if (!events.some(awaitingReply)) return [...events];
+    const from = Math.min(...events.filter(awaitingReply).map(e => e.sourceMessageIndex ?? 0));
+    const snapshot = await this.store.loadMessages(binding.code, Math.max(0, from));
+    if (!snapshot) return [...events];
+    await this.store.applySeatReplies({ roomInstanceId: seat.roomInstanceId, seatId: seat.seatId, name: binding.name },
+      snapshot.messages.map(row => row.message), now);
+    return this.store.list(seat);
+  }
   private id(prefix: string): string {
     return this.options.ids?.() ?? `${prefix}_${randomBytes(8).toString('hex')}`;
   }
@@ -251,8 +270,11 @@ export class WakeService {
         const length = Number(await this.client.command(['LLEN', `room-msgs:${binding.code}`]) ?? 0);
         const oldest = snap.count === null ? 0 : Math.max(0, snap.count - length);
         const beforeEvents = await this.store.list(seat);
-        await this.store.maintain(seat, snap.count !== null, oldest, now);
-        const events = await this.store.list(seat);
+        await this.store.maintain(seat, snap.count !== null, oldest, now, {
+          listening: await this.seatListening(binding, now),
+          ackReplyTimeoutMs: this.ackReplyTimeoutMs(),
+        });
+        const events = await this.settleReplies(binding, seat, await this.store.list(seat), now);
         await this.clearWakingIfTerminal(binding, beforeEvents, events);
         if (events.some(e => e.state === 'PENDING' || inFlight(e))) {
           console.info(`[wake] poll roomCode=${binding.code} seatId=${binding.seatId} pendingEventIds=${events.filter(e => e.state === 'PENDING').map(e => e.eventId).join(',')} inFlightEventIds=${events.filter(inFlight).map(e => e.eventId).join(',')}`);
@@ -399,6 +421,8 @@ export class WakeService {
           seat: managed?.seat ?? { roomInstanceId, seatId, name: binding.name, facts: { sole: false, humanBroadcastsToMe: true } },
           roomExpiresAt: managed?.expiresAt ?? binding.expiresAt,
           load: () => this.store.loadMessages(binding.code, 0),
+          listening: await this.seatListening(binding, now),
+          ackReplyTimeoutMs: this.ackReplyTimeoutMs(),
         });
       }
     }
@@ -494,7 +518,8 @@ export class WakeService {
       const noted = await this.client.command(['SET', `wake-noted:${event.eventId}`, '1', 'NX', 'PXAT', event.retainUntil]);
       if (noted === null) continue;
       const label = event.reason === 'messages_trimmed' ? '消息已被裁剪'
-        : event.reason === 'launcher_unavailable' ? '启动器不可用' : '本地唤醒失败';
+        : event.reason === 'launcher_unavailable' ? '启动器不可用'
+        : event.reason === 'acked_no_reply' ? '已读未回' : '本地唤醒失败';
       // No @ and no targetAgentName: the notice must not create another wake event.
       await appendSystemMessage(this.client as UpstashClient, binding.code, {
         id: this.now(), type: 'sys', name: 'system', initials: 'SY', color: '#888888', role: 'System',
@@ -521,7 +546,7 @@ function summarize(event: WakeEvent) {
 /** Process-local patrol. Started from the VPS entrypoint, never from tests or module import. */
 export function startWakePatrol(client: CommandClient, intervalMs = 180_000): { stop(): void } {
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000) throw new Error('invalid_patrol_interval');
-  const service = new WakeService(client, { authenticator: new MapDeviceAuthenticator(new Map()) });
+  const service = new WakeService(client, { authenticator: new MapDeviceAuthenticator(new Map()), ackReplyTimeoutMs: parseAckReplyTimeoutMs(process.env.WAKE_ACK_REPLY_MS) });
   const timer = setInterval(() => { void service.patrol().catch(() => {}); }, intervalMs);
   timer.unref?.();
   return { stop() { clearInterval(timer); } };
@@ -549,7 +574,12 @@ export async function generateForCommittedMessage(client: CommandClient, code: s
     if (binding.deviceId) deviceIds.add(binding.deviceId);
   }
   if (!seats.length) return;
-  await new RedisWakeStore(client).generate(seats, index, message, now, roomExpiresAt(room));
+  const store = new RedisWakeStore(client);
+  await store.generate(seats, index, message, now, roomExpiresAt(room));
+  if (message.client === 'cc') {
+    const author = seats.find(s => s.name === message.name);
+    if (author) await store.applySeatReplies(author, [message], now);
+  }
   // Only after generate succeeds, and only when a managed seat was included.
   // One signal per device. Sync and swallowed: notify must not fail the write.
   // Other processes never observe this; their polls keep the 1s recheck.

@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CodexCliAdapter, createAgyAdapter, createCursorAdapter, type ProcessSpawner, type SpawnedProcess } from './src/adapter.js';
 import { agyAntigravitySettingsPath } from './src/agyTrust.js';
+import type { ScreenSnapshot } from './src/cliScreenState.js';
 import { MemoryCredentialStore } from './src/credstore.js';
-import { cursorComposerHoldsDraft, cursorFirstSubmit, cursorFirstSubmitLanded, decideCursorFirstEnter, FileRunLock, MemoryRunLock, renderVisibleScreen, WakeDaemon, seatLogPath, type WakeApi } from './src/daemon.js';
+import { canInjectWake, cursorComposerHoldsDraft, cursorFirstSubmit, cursorFirstSubmitLanded, decideCursorFirstEnter, FileRunLock, MemoryRunLock, renderVisibleScreen, WakeDaemon, seatLogPath, type WakeApi } from './src/daemon.js';
 import { createHttpWakeApi, WakeHttpError } from './src/http.js';
 import { nextWait } from './src/interval.js';
 import { reuseWakePrompt, wakePrompt } from './src/prompt.js';
@@ -1641,5 +1642,391 @@ describe('state file round trip', () => {
     expect(resumeChild.calls[0]!.args.join('\n')).toContain('call_mcp_tool');
     expect(resumeTrusted).toBe(true);
     expect(resumeAllow).toBe(true);
+  });
+});
+
+describe('model validation on start and resume', () => {
+  it('accepts cursor model auto on start and resumes an idle seat with that model', async () => {
+    const child = spawner([]);
+    const sessionId = '22222222-2222-4222-8222-222222222222';
+    const daemon = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['cursor-agent', createCursorAdapter(child, {
+        directSpawn: true,
+        createChat: async () => sessionId,
+      })]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: true, cmdline: 'cursor-agent' }),
+      server: 'http://127.0.0.1:9',
+      joinRoom: async () => ({ seatKey: 'super-secret-key', cursor: 0, name: 'cursor-a' }),
+    });
+    const seat = await daemon.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'cursor-a',
+      cwd: '/work', adapterId: 'cursor-agent', model: 'auto',
+    });
+    expect(seat.model).toBe('auto');
+    expect(child.calls[0]!.args).toContain('--model');
+    expect(child.calls[0]!.args).toContain('auto');
+
+    let joined = 0;
+    const blocked = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['cursor-agent', createCursorAdapter(spawner([]), { directSpawn: true })]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      server: 'http://127.0.0.1:9',
+      joinRoom: async () => { joined += 1; return { seatKey: 'k', cursor: 0, name: 'cursor-a' }; },
+    });
+    await expect(blocked.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'cursor-a',
+      cwd: '/work', adapterId: 'cursor-agent', model: '-auto',
+    })).rejects.toThrow('model_not_allowed');
+    expect(joined).toBe(0);
+
+    const resumeChild = spawner([]);
+    const resume = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['cursor-agent', createCursorAdapter(resumeChild, { directSpawn: true })]]),
+      state: { seats: [{ seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'cursor-a', adapterId: 'cursor-agent', model: 'auto', sessionId, cwd: '/work', status: 'idle' }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+    });
+    await resume.tick();
+    expect(resumeChild.calls).toHaveLength(1);
+    expect(resumeChild.calls[0]!.args).toContain('--model');
+    expect(resumeChild.calls[0]!.args).toContain('auto');
+    expect(resume.seats[0]).toMatchObject({ status: 'running', model: 'auto', sessionId });
+  });
+});
+
+function screen(state: ScreenSnapshot['state'], detail?: string): ScreenSnapshot {
+  return { state, since: '2026-12-04T00:00:00.000Z', adapterId: 'codex', ...(detail ? { detail } : {}) };
+}
+
+describe('wake screen guard (M-009)', () => {
+  async function guardedDaemon(input: {
+    snapshot: () => ScreenSnapshot | undefined;
+    provideReader?: boolean;
+    provideWriter?: boolean;
+    wakeRunId?: string;
+    withInFlight?: boolean;
+    now?: () => number;
+    alive?: boolean;
+    persist?: (state: DaemonState) => Promise<void> | void;
+    orphanKeepMs?: number;
+  }) {
+    const child = spawner([THREAD]);
+    const stopped: number[] = [];
+    const writes: string[] = [];
+    const surface = api();
+    surface.poll = async () => {
+      surface.calls.push('poll');
+      return {
+        nextPollMs: 5_000,
+        seats: [{
+          seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', status: 'active' as const,
+          pending: [{ eventId: 'wk:live', preview: '@ wake' }],
+          inFlight: input.withInFlight ? [{ eventId: 'wk:old', claimId: 'cl-old' }] : [],
+          failed: [],
+        }],
+      };
+    };
+    const creds = new MemoryCredentialStore();
+    await creds.set('seat:st_a', 'seat-key-secret');
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 400,
+        ...(input.wakeRunId ? { wakeRunId: input.wakeRunId } : {}),
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: input.alive ?? true, cmdline: 'codex' }),
+      ...(input.now ? { now: input.now } : {}),
+      resumeGraceMs: 8_000,
+      stopProcess: pid => { stopped.push(pid); },
+      credentials: creds,
+      injectEnterDelayMs: 0,
+      ...(input.persist ? { persist: input.persist } : {}),
+      ...(input.orphanKeepMs !== undefined ? { orphanKeepMs: input.orphanKeepMs } : {}),
+      ...(input.provideWriter === false ? {} : { writeSeatStdin: (_seatId, data) => { writes.push(data); return true; } }),
+      ...(input.provideReader === false ? {} : { readSeatState: () => input.snapshot() }),
+    });
+    return { daemon, surface, child, stopped, writes };
+  }
+
+  it('canInjectWake: only idle (without menu) and turn_done are injectable', () => {
+    expect(canInjectWake(undefined)).toBe(true);
+    expect(canInjectWake(screen('idle'))).toBe(true);
+    expect(canInjectWake(screen('turn_done'))).toBe(true);
+    expect(canInjectWake(screen('idle', 'menu'))).toBe(false);
+    // M-010: preview() collapses idle+menu to turn_done after a completed
+    // turn, so the menu detail must block injection for turn_done too.
+    expect(canInjectWake(screen('turn_done', 'menu'))).toBe(false);
+    expect(canInjectWake(screen('working'))).toBe(false);
+    expect(canInjectWake(screen('awaiting_approval', 'permission'))).toBe(false);
+    expect(canInjectWake(screen('starting'))).toBe(false);
+    expect(canInjectWake(screen('starting', 'login'))).toBe(false);
+    expect(canInjectWake(screen('starting', 'workspace_trust'))).toBe(false);
+    expect(canInjectWake(screen('starting', 'update_prompt'))).toBe(false);
+    expect(canInjectWake(screen('unknown'))).toBe(false);
+    expect(canInjectWake(screen('exited'))).toBe(false);
+    expect(canInjectWake(screen('crashed'))).toBe(false);
+  });
+
+  const blocked: Array<[string, ScreenSnapshot]> = [
+    ['working', screen('working')],
+    ['awaiting_approval', screen('awaiting_approval', 'permission')],
+    ['starting/login', screen('starting', 'login')],
+    ['starting/workspace_trust', screen('starting', 'workspace_trust')],
+    ['starting/update_prompt', screen('starting', 'update_prompt')],
+    ['idle/menu', screen('idle', 'menu')],
+    ['turn_done/menu', screen('turn_done', 'menu')],
+    ['unknown', screen('unknown')],
+  ];
+  for (const [label, blockedScreen] of blocked) {
+    it(`defers without claim, resume_failed or kill while ${label}, then injects once idle`, async () => {
+      let current: ScreenSnapshot = blockedScreen;
+      const { daemon, surface, child, stopped, writes } = await guardedDaemon({ snapshot: () => current });
+      await daemon.tick();
+      expect(writes).toEqual([]);
+      expect(stopped).toEqual([]);
+      expect(child.calls).toHaveLength(0);
+      expect(surface.calls.filter(call => call.startsWith('claim'))).toEqual([]);
+      expect(surface.calls).not.toContain('resume_failed');
+      expect(surface.calls).not.toContain('resume_started');
+      expect(daemon.waitMs).toBe(1_000);
+      expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400 });
+      current = screen('idle');
+      await daemon.tick();
+      expect(writes).toHaveLength(2);
+      expect(writes[0]!.startsWith('\x1b[200~')).toBe(true);
+      expect(writes[1]).toBe('\r');
+      expect(surface.calls).toContain('resume_started');
+      expect(stopped).toEqual([]);
+    });
+  }
+
+  it('injects immediately on idle and on turn_done', async () => {
+    for (const ok of [screen('idle'), screen('turn_done')]) {
+      const { daemon, stopped, writes } = await guardedDaemon({ snapshot: () => ok });
+      await daemon.tick();
+      expect(writes).toHaveLength(2);
+      expect(stopped).toEqual([]);
+    }
+  });
+
+  it('keeps today\'s behavior (inject) when no snapshot is available', async () => {
+    const none = await guardedDaemon({ snapshot: () => undefined, provideReader: false });
+    await none.daemon.tick();
+    expect(none.writes).toHaveLength(2);
+    const undef = await guardedDaemon({ snapshot: () => undefined });
+    await undef.daemon.tick();
+    expect(undef.writes).toHaveLength(2);
+  });
+
+  it('keeps deferring after the live-listen grace expires: no fail-stale, no inject, no kill', async () => {
+    let now = 1_000_000;
+    let current: ScreenSnapshot = screen('working');
+    const { daemon, surface, child, stopped, writes } = await guardedDaemon({
+      snapshot: () => current, wakeRunId: 'wr_1', withInFlight: true, now: () => now,
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('claim:wr_1'); // merge inside the grace window
+    for (const step of [8_000, 60_000]) {
+      surface.calls.length = 0;
+      now += step;
+      await daemon.tick();
+      expect(surface.calls).toContain('renew');
+      expect(surface.calls).not.toContain('resume_failed');
+      expect(surface.calls.filter(call => call.startsWith('claim'))).toEqual([]);
+      expect(writes).toEqual([]);
+      expect(stopped).toEqual([]);
+      expect(child.calls).toHaveLength(0);
+      expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1' });
+      expect(daemon.waitMs).toBe(1_000);
+    }
+    current = screen('idle');
+    await daemon.tick();
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+  });
+
+  it('still uses stop+resume when the process is dead, whatever the last screen was', async () => {
+    const { daemon, child, writes } = await guardedDaemon({ snapshot: () => screen('working'), alive: false });
+    await daemon.tick();
+    expect(writes).toEqual([]);
+    expect(child.calls).toHaveLength(1);
+    expect(child.calls[0]!.args[0]).toBe('resume');
+  });
+
+  it('fails an orphan inFlight once, never renews it, and re-injects the event', async () => {
+    const { daemon, surface, stopped, writes } = await guardedDaemon({
+      snapshot: () => screen('idle'), withInFlight: true,
+    });
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(surface.calls).not.toContain('renew');
+    expect(surface.calls).toContain('resume_started');
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+    expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1' });
+    // Second tick: the re-claimed run is live now, so the old claim is
+    // renewed (not failed again) and the new pending merges into it.
+    surface.calls.length = 0;
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(0);
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).toContain('claim:wr_1');
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+  });
+
+  it('does not fail an orphan while the screen is busy, then fails it once idle', async () => {
+    let current: ScreenSnapshot = screen('working');
+    const { daemon, surface, stopped, writes } = await guardedDaemon({
+      snapshot: () => current, withInFlight: true,
+    });
+    await daemon.tick();
+    expect(surface.calls).not.toContain('resume_failed');
+    expect(surface.calls).not.toContain('renew');
+    expect(surface.calls.filter(call => call.startsWith('claim'))).toEqual([]);
+    expect(writes).toEqual([]);
+    expect(stopped).toEqual([]);
+    expect(daemon.waitMs).toBe(1_000);
+    current = screen('idle');
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(writes).toHaveLength(2);
+    expect(stopped).toEqual([]);
+  });
+
+  it('never fails a live run: a valid wakeRunId in listen is renewed and merged', async () => {
+    const { daemon, surface, stopped, writes } = await guardedDaemon({
+      snapshot: () => screen('idle'), wakeRunId: 'wr_1', withInFlight: true,
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).toContain('claim:wr_1');
+    expect(surface.calls).not.toContain('resume_failed');
+    expect(writes).toEqual([]);
+    expect(stopped).toEqual([]);
+    expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1' });
+  });
+
+  it('fails an orphan on a dead seat without a screen gate, then resumes fresh', async () => {
+    const { daemon, surface, child, stopped, writes } = await guardedDaemon({
+      snapshot: () => screen('working'), withInFlight: true, alive: false,
+    });
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(surface.calls).not.toContain('renew');
+    expect(writes).toEqual([]);
+    expect(child.calls).toHaveLength(1);
+    expect(child.calls[0]!.args[0]).toBe('resume');
+    expect(stopped).toEqual([]);
+  });
+
+  it('keeps renewing an orphan when a running seat has no writer (no kill from the fix)', async () => {
+    const { daemon, surface } = await guardedDaemon({
+      snapshot: () => screen('idle'), withInFlight: true, provideWriter: false,
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).not.toContain('resume_failed');
+    // Within the keep bound the claim is renewed, not failed.
+  });
+
+  it('fails a no-writer orphan after the keep bound so the server can re-dispatch', async () => {
+    let now = 1_000_000;
+    let alive = true;
+    const child = spawner([THREAD]);
+    const surface = api();
+    surface.poll = async () => ({
+      nextPollMs: 5_000,
+      seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', status: 'active' as const,
+        pending: [],
+        inFlight: [{ eventId: 'wk:old', claimId: 'cl-old' }],
+        failed: [],
+      }],
+    });
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 400,
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive, cmdline: 'codex' }),
+      now: () => now,
+      resumeGraceMs: 8_000,
+      orphanKeepMs: 5_000,
+      injectEnterDelayMs: 0,
+      stopProcess: () => { alive = false; },
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).not.toContain('resume_failed');
+    surface.calls.length = 0;
+    now += 5_001;
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(surface.calls).not.toContain('renew');
+  });
+
+  it('writes claimIds when a wake is injected and keeps them across a live restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-inflight-'));
+    const path = join(directory, 'daemon.json');
+    const { daemon } = await guardedDaemon({
+      snapshot: () => screen('idle'),
+      persist: state => writeState(path, state),
+    });
+    await daemon.tick();
+    const saved = await readState(path);
+    expect(saved.seats[0]).toMatchObject({ wakeRunId: 'wr_1', claimIds: ['cl-wk:live'] });
+
+    const surface = api();
+    const child = spawner([THREAD]);
+    const restarted = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: saved,
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: true, cmdline: 'codex' }),
+    });
+    await restarted.recoverDeadInFlight();
+    expect(surface.calls).not.toContain('resume_failed');
+    expect(restarted.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1', claimIds: ['cl-wk:live'] });
+  });
+});
+
+describe('persisted in-flight wakes', () => {
+  it('reports resume_failed for persisted claims when the agent process is dead after restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-dead-'));
+    const path = join(directory, 'daemon.json');
+    const surface = api();
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(spawner([THREAD]), codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 4242, wakeRunId: 'wr_old',
+        claimIds: ['cl-old'],
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      persist: state => writeState(path, state),
+    });
+    expect(daemon.seats[0]).toMatchObject({ status: 'idle', pid: undefined, wakeRunId: undefined, claimIds: ['cl-old'] });
+    await daemon.recoverDeadInFlight();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toEqual(['resume_failed']);
+    expect(daemon.seats[0]!.claimIds).toBeUndefined();
+    expect(daemon.seats[0]!.wakeRunId).toBeUndefined();
+    expect((await readState(path)).seats[0]!.claimIds).toBeUndefined();
   });
 });
