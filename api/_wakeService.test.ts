@@ -328,7 +328,7 @@ describe('POST /api/wake', () => {
     await api.store.confirmRead(CODE, 'codex-a', { seatKey: KEY }, {
       since: 0, cursor: 1, delivered: [{ index: 0, message: { id: msg.id } }], timeoutMs: 0,
     }, now);
-    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('SUCCEEDED');
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
     expect(waking()).toBeTruthy();
   });
 
@@ -363,5 +363,91 @@ describe('POST /api/wake', () => {
     expect(cancelled.hashes.get(`room-waking:${CODE}`)?.has('st_a')).toBe(true);
     await cancelApi.unregister('dev-a', { seatId: 'st_a' });
     expect(cancelled.hashes.get(`room-waking:${CODE}`)?.has('st_a') ?? false).toBe(false);
+  });
+});
+
+describe('acked awaiting reply', () => {
+  function apiWithTimeout(redis: WakeTestRedis, now: () => number, ackReplyTimeoutMs = 5_000) {
+    let n = 0;
+    return new WakeService(redis, {
+      authenticator: new MapDeviceAuthenticator(new Map([['token-a', 'dev-a']])),
+      now, ids: () => `id${++n}`, ackReplyTimeoutMs,
+    });
+  }
+
+  async function ackTrigger(redis: WakeTestRedis, api: WakeService, now: number) {
+    const trigger = { ...message('@codex-a look', 10), name: 'host', client: 'web' as const };
+    seed(redis, room(), [trigger], 1);
+    await api.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    await api.poll('dev-a');
+    await api.store.confirmRead(CODE, 'codex-a', { seatKey: KEY }, {
+      since: 0, cursor: 1, delivered: [{ index: 0, message: { id: trigger.id } }], timeoutMs: 0,
+    }, now);
+    return trigger;
+  }
+
+  it('marks SUCCEEDED on a real reply, ignores a short ack, and does not re-issue later', async () => {
+    const redis = new WakeTestRedis();
+    let now = 50_000;
+    const api = apiWithTimeout(redis, () => now);
+    await ackTrigger(redis, api, now);
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
+
+    const shortAck: Message = { id: 11, type: 'msg', name: 'codex-a', initials: 'CA', color: '#111', role: '', text: 'Got it.', client: 'cc', time: now + 1 };
+    redis.lists.get(`room-msgs:${CODE}`)!.push(JSON.stringify(shortAck));
+    redis.values.set(`room-msg-count:${CODE}`, '2');
+    await generateForCommittedMessage(redis, CODE, 1, shortAck, now + 1);
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
+
+    const reply: Message = { id: 12, type: 'msg', name: 'codex-a', initials: 'CA', color: '#111', role: '', text: 'M013-ORPHAN-AGY-OK', client: 'cc', time: now + 2 };
+    redis.lists.get(`room-msgs:${CODE}`)!.push(JSON.stringify(reply));
+    redis.values.set(`room-msg-count:${CODE}`, '3');
+    await generateForCommittedMessage(redis, CODE, 2, reply, now + 2);
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('SUCCEEDED');
+
+    now += 10_000;
+    const body = await api.poll('dev-a') as { seats: { pending: unknown[]; failed: unknown[] }[] };
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('SUCCEEDED');
+    expect(body.seats[0]!.pending).toEqual([]);
+    expect(body.seats[0]!.failed).toEqual([]);
+  });
+
+  it('re-issues after the timeout when the seat is not listening, then fails with acked_no_reply', async () => {
+    const redis = new WakeTestRedis();
+    let now = 50_000;
+    const api = apiWithTimeout(redis, () => now);
+    await ackTrigger(redis, api, now);
+
+    now += 4_999;
+    await api.poll('dev-a');
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
+
+    now += 1;
+    const first = await api.poll('dev-a') as { seats: { pending: { eventId: string }[] }[] };
+    expect((await api.store.get('wk:ri_1:0:st_a'))).toMatchObject({ state: 'PENDING', attempts: 1 });
+    expect(first.seats[0]!.pending.map(event => event.eventId)).toContain('wk:ri_1:0:st_a');
+
+    await api.store.confirmRead(CODE, 'codex-a', { seatKey: KEY }, {
+      since: 0, cursor: 1, delivered: [{ index: 0, message: { id: 10 } }], timeoutMs: 0,
+    }, now);
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
+    now += 5_000;
+    const second = await api.poll('dev-a') as { seats: { failed: { reason?: string }[] }[] };
+    expect((await api.store.get('wk:ri_1:0:st_a'))).toMatchObject({ state: 'FAILED', attempts: 2, reason: 'acked_no_reply' });
+    expect(second.seats[0]!.failed.some(event => event.reason === 'acked_no_reply')).toBe(true);
+  });
+
+  it('does not re-issue while the seat still holds a live listen lease', async () => {
+    const redis = new WakeTestRedis();
+    let now = 50_000;
+    const api = apiWithTimeout(redis, () => now);
+    await ackTrigger(redis, api, now);
+    const current = JSON.parse(redis.values.get(`room:${CODE}`)!) as Room;
+    current.participants = current.participants.map(person => person.seatId === 'st_a'
+      ? { ...person, listenUntil: now + 60_000 } : person);
+    redis.values.set(`room:${CODE}`, JSON.stringify(current));
+    now += 10_000;
+    await api.poll('dev-a');
+    expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
   });
 });

@@ -1714,6 +1714,8 @@ describe('wake screen guard (M-009)', () => {
     withInFlight?: boolean;
     now?: () => number;
     alive?: boolean;
+    persist?: (state: DaemonState) => Promise<void> | void;
+    orphanKeepMs?: number;
   }) {
     const child = spawner([THREAD]);
     const stopped: number[] = [];
@@ -1748,6 +1750,8 @@ describe('wake screen guard (M-009)', () => {
       stopProcess: pid => { stopped.push(pid); },
       credentials: creds,
       injectEnterDelayMs: 0,
+      ...(input.persist ? { persist: input.persist } : {}),
+      ...(input.orphanKeepMs !== undefined ? { orphanKeepMs: input.orphanKeepMs } : {}),
       ...(input.provideWriter === false ? {} : { writeSeatStdin: (_seatId, data) => { writes.push(data); return true; } }),
       ...(input.provideReader === false ? {} : { readSeatState: () => input.snapshot() }),
     });
@@ -1933,7 +1937,96 @@ describe('wake screen guard (M-009)', () => {
     await daemon.tick();
     expect(surface.calls).toContain('renew');
     expect(surface.calls).not.toContain('resume_failed');
-    // The existing no-writer stop+resume path still handles the seat; the
-    // orphan fix itself neither fails the claim nor changes that path.
+    // Within the keep bound the claim is renewed, not failed.
+  });
+
+  it('fails a no-writer orphan after the keep bound so the server can re-dispatch', async () => {
+    let now = 1_000_000;
+    let alive = true;
+    const child = spawner([THREAD]);
+    const surface = api();
+    surface.poll = async () => ({
+      nextPollMs: 5_000,
+      seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', status: 'active' as const,
+        pending: [],
+        inFlight: [{ eventId: 'wk:old', claimId: 'cl-old' }],
+        failed: [],
+      }],
+    });
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 400,
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive, cmdline: 'codex' }),
+      now: () => now,
+      resumeGraceMs: 8_000,
+      orphanKeepMs: 5_000,
+      injectEnterDelayMs: 0,
+      stopProcess: () => { alive = false; },
+    });
+    await daemon.tick();
+    expect(surface.calls).toContain('renew');
+    expect(surface.calls).not.toContain('resume_failed');
+    surface.calls.length = 0;
+    now += 5_001;
+    await daemon.tick();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toHaveLength(1);
+    expect(surface.calls).not.toContain('renew');
+  });
+
+  it('writes claimIds when a wake is injected and keeps them across a live restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-inflight-'));
+    const path = join(directory, 'daemon.json');
+    const { daemon } = await guardedDaemon({
+      snapshot: () => screen('idle'),
+      persist: state => writeState(path, state),
+    });
+    await daemon.tick();
+    const saved = await readState(path);
+    expect(saved.seats[0]).toMatchObject({ wakeRunId: 'wr_1', claimIds: ['cl-wk:live'] });
+
+    const surface = api();
+    const child = spawner([THREAD]);
+    const restarted = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: saved,
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: true, cmdline: 'codex' }),
+    });
+    await restarted.recoverDeadInFlight();
+    expect(surface.calls).not.toContain('resume_failed');
+    expect(restarted.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1', claimIds: ['cl-wk:live'] });
+  });
+});
+
+describe('persisted in-flight wakes', () => {
+  it('reports resume_failed for persisted claims when the agent process is dead after restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-dead-'));
+    const path = join(directory, 'daemon.json');
+    const surface = api();
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(spawner([THREAD]), codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 4242, wakeRunId: 'wr_old',
+        claimIds: ['cl-old'],
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      persist: state => writeState(path, state),
+    });
+    expect(daemon.seats[0]).toMatchObject({ status: 'idle', pid: undefined, wakeRunId: undefined, claimIds: ['cl-old'] });
+    await daemon.recoverDeadInFlight();
+    expect(surface.calls.filter(call => call === 'resume_failed')).toEqual(['resume_failed']);
+    expect(daemon.seats[0]!.claimIds).toBeUndefined();
+    expect(daemon.seats[0]!.wakeRunId).toBeUndefined();
+    expect((await readState(path)).seats[0]!.claimIds).toBeUndefined();
   });
 });

@@ -72,7 +72,7 @@ describe('managed room_listen and room_sleep', () => {
     });
     expect(read.isError).toBeFalsy();
     const event = await new RedisWakeStore(redis).get('wk:ri_1:1:st_a');
-    expect(event?.state).toBe('SUCCEEDED');
+    expect(event?.state).toBe('ACKED');
     expect(event?.receipt).toMatchObject({ receiptKind: 'managed_read', wakeRunId: 'wr' });
   });
 
@@ -119,7 +119,7 @@ describe('managed room_listen and room_sleep', () => {
     expect(page2.messages[4].cursor).toBe(24);
     expect(page2.nextAction.tool).toBe('room_send');
     const acked = await new RedisWakeStore(redis).get('wk:ri_1:22:st_a');
-    expect(acked?.state).toBe('SUCCEEDED');
+    expect(acked?.state).toBe('ACKED');
     expect(acked?.receipt).toMatchObject({ receiptKind: 'managed_read', wakeRunId: 'wr' });
   });
 

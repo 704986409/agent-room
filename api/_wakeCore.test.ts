@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@agent-room/shared';
 import {
-  ACK_LEASE_MS, CLAIM_LEASE_MS, MAX_WAIT_MS, acknowledge, eventsForMessage, gapEvent, messageEvent,
-  readStart, registrationCursor, transition, verifySeat, type ManagedSeat, type ReadBatch, type WakeEvent,
+  ACK_LEASE_MS, ACK_REPLY_TIMEOUT_MS, CLAIM_LEASE_MS, MAX_WAIT_MS, acknowledge, eventsForMessage, gapEvent,
+  isShortWakeAck, messageEvent, parseAckReplyTimeoutMs, readStart, registrationCursor, transition, verifySeat,
+  type ManagedSeat, type ReadBatch, type WakeEvent,
 } from './_wakeCore.js';
 
 const seat: ManagedSeat = { roomInstanceId: 'ri', seatId: 'st', name: 'bot', facts: { sole: false, humanBroadcastsToMe: false } };
@@ -71,7 +72,7 @@ describe('wake reducer', () => {
 describe('verified delivery rules', () => {
   it.each(['PENDING', 'CLAIMED', 'WAITING_ACK'] as const)('acknowledges %s without requiring a run claim', state => {
     expect(acknowledge({ ...pending(), state }, seat, batch({ wakeRunId: 'old-run' }), 2_000))
-      .toMatchObject({ state: 'SUCCEEDED', receipt: { receiptKind: 'managed_read', wakeRunId: 'old-run', ackedAt: 2_000 }, retainUntil: 2_000 + MAX_WAIT_MS });
+      .toMatchObject({ state: 'ACKED', ackedAt: 2_000, receipt: { receiptKind: 'managed_read', wakeRunId: 'old-run', ackedAt: 2_000 }, retainUntil: 2_000 + MAX_WAIT_MS });
   });
   it('checks actual returned indexes, id, range, instance and seat, not just end cursor', () => {
     for (const b of [batch({ since: 185 }), batch({ cursor: 184 }), batch({ delivered: [] }),
@@ -85,7 +86,7 @@ describe('verified delivery rules', () => {
   it('records authenticated listen epoch and confirms merged events individually', () => {
     const b = batch({ timeoutMs: 5_000, listenEpoch: 2 });
     expect(acknowledge(pending(), seat, b, 2_000)?.receipt).toMatchObject({ receiptKind: 'managed_listen', listenEpoch: 2 });
-    expect(acknowledge(messageEvent(seat, 186, msg(9), 1_000, 700_000_000), seat, b, 2_000)?.state).toBe('SUCCEEDED');
+    expect(acknowledge(messageEvent(seat, 186, msg(9), 1_000, 700_000_000), seat, b, 2_000)?.state).toBe('ACKED');
     expect(acknowledge(pending(), seat, batch({ timeoutMs: 5_000 }), 2_000)).toBeNull();
   });
   it('verifies the current seatKey hash with constant-time comparison', () => {
@@ -148,5 +149,58 @@ describe('send/scan addressing parity with room_listen', () => {
     const result = messageEvent(authority, 184, msg(), 1_000, 700_000_000);
     expect(result).not.toHaveProperty('facts');
     expect(result).not.toHaveProperty('seatKeyHash');
+  });
+});
+
+describe('acked awaiting reply', () => {
+  const acked = () => acknowledge(pending(), seat, batch(), 2_000)!;
+  it('treats only short acknowledgements as non-replies', () => {
+    for (const text of ['Got it.', 'got it', 'On it.', 'OK', 'okay.', '收到', '收到，我看一下', '好的', '好', '嗯']) {
+      expect(isShortWakeAck(text)).toBe(true);
+    }
+    for (const text of ['M013-ORPHAN-AGY-OK', 'Got it. M013-ORPHAN-AGY-OK', 'done with the task', '']) {
+      expect(isShortWakeAck(text)).toBe(false);
+    }
+    expect(parseAckReplyTimeoutMs(undefined)).toBe(ACK_REPLY_TIMEOUT_MS);
+    expect(parseAckReplyTimeoutMs('600000')).toBe(600_000);
+    expect(parseAckReplyTimeoutMs('500')).toBe(ACK_REPLY_TIMEOUT_MS);
+  });
+  it('stays ACKED on a short ack and succeeds on a real reply or a second post', () => {
+    const first = transition(acked(), { kind: 'reply', text: 'Got it.', postedAt: 2_001 }, 2_001)!;
+    expect(first).toMatchObject({ state: 'ACKED', shortAckCount: 1 });
+    expect(transition(first, { kind: 'reply', text: 'Got it.', postedAt: 1_999 }, 2_002)).toBeNull();
+    expect(transition(first, { kind: 'reply', text: 'M013-ORPHAN-AGY-OK', postedAt: 2_002 }, 2_002))
+      .toMatchObject({ state: 'SUCCEEDED' });
+    expect(transition(first, { kind: 'reply', text: 'Got it.', postedAt: 2_003 }, 2_003))
+      .toMatchObject({ state: 'SUCCEEDED' });
+    expect(transition(acked(), { kind: 'reply', text: 'M013-ORPHAN-AGY-OK', postedAt: 2_001 }, 2_001))
+      .toMatchObject({ state: 'SUCCEEDED' });
+  });
+  it('does not re-issue before the timeout, while listening, or after a real reply', () => {
+    const e = acked();
+    expect(transition(e, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 5_000 }, 6_999)).toBeNull();
+    expect(transition(e, { kind: 'maintain', roomExists: true, oldestRetained: 0, listening: true, ackReplyTimeoutMs: 5_000 }, 20_000)).toBeNull();
+    const done = transition(e, { kind: 'reply', text: 'M013-ORPHAN-AGY-OK', postedAt: 2_100 }, 2_100)!;
+    expect(transition(done, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 1 }, 20_000)).toBeNull();
+  });
+  it('re-issues once after the timeout and fails with acked_no_reply when retries are exhausted', () => {
+    let e = acked();
+    e = transition(e, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 5_000 }, 7_000)!;
+    expect(e).toMatchObject({ state: 'PENDING', attempts: 1 });
+    expect(e.ackedAt).toBe(2_000);
+    expect(e.claimId).toBeUndefined();
+    // A late real reply after re-issue still succeeds and must not be re-issued again.
+    expect(transition(e, { kind: 'reply', text: 'M013-ORPHAN-AGY-OK', postedAt: 7_100 }, 7_100))
+      .toMatchObject({ state: 'SUCCEEDED' });
+    e = acked();
+    e = transition(e, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 5_000 }, 7_000)!;
+    e = transition(e, { kind: 'claim', claimId: 'c2', deviceId: 'd', wakeRunId: 'r2' }, 7_001)!;
+    const started = transition(e, { kind: 'resume_started', claimId: 'c2', deviceId: 'd' }, 7_002)!;
+    e = acknowledge(started, seat, batch(), 7_003)!;
+    expect(e.state).toBe('ACKED');
+    expect(e.attempts).toBe(1);
+    e = transition(e, { kind: 'maintain', roomExists: true, oldestRetained: 0, ackReplyTimeoutMs: 5_000 }, 12_003)!;
+    expect(e).toMatchObject({ state: 'FAILED', attempts: 2, reason: 'acked_no_reply' });
+    expect(transition(e, { kind: 'reply', text: 'too late', postedAt: 12_100 }, 12_100)).toBeNull();
   });
 });

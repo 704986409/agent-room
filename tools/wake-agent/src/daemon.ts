@@ -179,6 +179,11 @@ export interface WakeDaemonOptions {
    * Windows idle flush (60ms). Tests set 0.
    */
   injectEnterDelayMs?: number;
+  /**
+   * How long to keep renewing an orphan inFlight when the seat is alive but
+   * has no PTY writer. After this the claim is failed so the server can re-dispatch.
+   */
+  orphanKeepMs?: number;
 }
 
 /**
@@ -427,6 +432,9 @@ export function cursorFirstSubmit(input: {
  * starting (login / workspace_trust / update_prompt), idle+menu, turn_done+menu,
  * unknown and exited / crashed are not. No snapshot means "do not block" (old behavior).
  */
+/** Bound for failOrphanInFlight `keep` (alive seat, no PTY writer). */
+export const ORPHAN_KEEP_MS = 180_000;
+
 export function canInjectWake(snapshot: ScreenSnapshot | undefined): boolean {
   if (!snapshot) return true;
   // A menu is open: typing would land in the menu / composer, whatever the
@@ -465,6 +473,8 @@ export class WakeDaemon {
   private readonly cursorFirstSubmitNoted = new Set<string>();
   /** Orphan inFlight claimIds already failed once — never fail the same one twice. */
   private readonly orphanFailed = new Set<string>();
+  /** When each no-writer orphan keep started, so it cannot renew forever. */
+  private readonly orphanKeepSince = new Map<string, number>();
   /** While deferring for live-listen grace, poll again soon instead of the busy floor. */
   private static readonly GRACE_BUSY_WAIT_MS = 1_000;
 
@@ -473,6 +483,57 @@ export class WakeDaemon {
     const resolve = options.adapterCommand
       ?? ((adapterId: string) => options.adapters.get(adapterId)?.command ?? adapterId);
     this.options.state = reconcileAfterRestart(options.state, options.inspect, resolve);
+    for (const seat of this.options.state.seats) {
+      if (seat.claimIds?.length) this.claimsBySeat.set(seat.seatId, seat.claimIds);
+    }
+  }
+
+  private now(): number { return this.options.now?.() ?? Date.now(); }
+
+  private rememberInFlight(seat: SeatRecord, wakeRunId: string | undefined, claimIds: string[]): void {
+    seat.wakeRunId = wakeRunId;
+    seat.claimIds = claimIds.length ? claimIds : undefined;
+    if (claimIds.length) this.claimsBySeat.set(seat.seatId, claimIds);
+    else this.claimsBySeat.delete(seat.seatId);
+    this.persistState('in-flight');
+  }
+
+  private clearInFlight(seat: SeatRecord): void {
+    seat.wakeRunId = undefined;
+    seat.claimIds = undefined;
+    this.claimsBySeat.delete(seat.seatId);
+    this.orphanKeepSince.delete(seat.seatId);
+  }
+
+  private persistState(reason: string): void {
+    void Promise.resolve().then(() => this.options.persist?.(this.options.state))
+      .catch(error => this.logLine(`[wake] persist ${reason} failed reason=${messageOf(error)}`));
+  }
+
+  /**
+   * After a restart, fail claims whose agent process is gone so the server
+   * rolls them back to PENDING and can re-dispatch.
+   */
+  async recoverDeadInFlight(): Promise<void> {
+    let changed = false;
+    for (const seat of this.options.state.seats) {
+      const claims = seat.claimIds ?? this.claimsBySeat.get(seat.seatId) ?? [];
+      if (!claims.length) continue;
+      const alive = seat.status === 'running' && !!seat.pid && this.options.inspect(seat.pid).alive;
+      if (alive) continue;
+      try {
+        await this.options.api.progress({ claims: claims.map(claimId => ({ claimId, status: 'resume_failed' as const })) });
+        this.logLine(`[wake] fail dead inFlight after restart roomCode=${seat.code} seatId=${seat.seatId} claimIds=${claims.join(',')}`);
+      } catch (error) {
+        this.logLine(`[wake] fail dead inFlight failed seatId=${seat.seatId} reason=${messageOf(error)}`);
+      }
+      this.clearInFlight(seat);
+      changed = true;
+    }
+    if (changed) {
+      try { await this.options.persist?.(this.options.state); }
+      catch (error) { this.logLine(`[wake] persist dead inFlight failed reason=${messageOf(error)}`); }
+    }
   }
 
   get seats(): readonly SeatRecord[] { return this.options.state.seats; }
@@ -666,6 +727,7 @@ export class WakeDaemon {
 
   async run(): Promise<void> {
     await this.releaseStaleLocks();
+    await this.recoverDeadInFlight();
     const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>(resolve => {
       this.wakeSleep = resolve;
       this.timer = setTimeout(() => {
@@ -995,7 +1057,7 @@ export class WakeDaemon {
     this.options.log?.(line);
     seat.status = 'revoked';
     seat.pid = undefined;
-    seat.wakeRunId = undefined;
+    this.clearInFlight(seat);
     void Promise.resolve().then(() => this.options.lock.release(seat.seatId)).catch(() => {});
   }
 
@@ -1011,10 +1073,16 @@ export class WakeDaemon {
     if (seat.status !== 'running' || !seat.pid) return;
     const seen = this.options.inspect(seat.pid);
     if (seen.alive) return;
+    const claims = seat.claimIds ?? this.claimsBySeat.get(seat.seatId) ?? [];
     seat.status = 'idle';
     seat.pid = undefined;
-    seat.wakeRunId = undefined;
+    this.clearInFlight(seat);
     void Promise.resolve().then(() => this.options.lock.release(seat.seatId)).catch(() => {});
+    if (claims.length) {
+      void Promise.resolve().then(() => this.options.api.progress({ claims: claims.map(claimId => ({ claimId, status: 'resume_failed' as const })) }))
+        .catch(error => this.logLine(`[wake] progress failed seatId=${seat.seatId} reason=${error instanceof Error ? error.message : String(error)}`));
+    }
+    this.persistState('process-exit');
   }
 
   private watchExit(seatId: string, pid: number, exited: Promise<number>): void {
@@ -1025,8 +1093,7 @@ export class WakeDaemon {
       this.logLine(`[listen] process exit roomCode=${seat.code} seatId=${seatId} pid=${pid} code=${code} claims=${claims.length}`);
       seat.status = 'idle';
       seat.pid = undefined;
-      seat.wakeRunId = undefined;
-      this.claimsBySeat.delete(seatId);
+      this.clearInFlight(seat);
       void Promise.resolve().then(() => this.options.lock.release(seatId)).catch(() => {});
       if (code !== 0 && claims.length) {
         void Promise.resolve().then(() => this.options.api.progress({ claims: claims.map(claimId => ({ claimId, status: 'resume_failed' as const })) }))
@@ -1051,8 +1118,8 @@ export class WakeDaemon {
       return;
     }
     const cleared = seat.wakeRunId;
-    seat.wakeRunId = undefined;
-    this.claimsBySeat.delete(seat.seatId);
+    this.clearInFlight(seat);
+    this.persistState('sleep');
     this.logLine(`[wake] sleep clear wakeRunId roomCode=${seat.code} seatId=${seat.seatId} sleptAt=${new Date(sleptAt).toISOString()} was=${cleared}`);
   }
 
@@ -1299,8 +1366,7 @@ export class WakeDaemon {
     } catch (error) {
       this.logLine(`[wake] inject progress failed roomCode=${seat.code} seatId=${seat.seatId} reason=${messageOf(error)}`);
     }
-    seat.wakeRunId = claimed.wakeRunId;
-    this.claimsBySeat.set(seat.seatId, ok.map(claim => claim.claimId!));
+    this.rememberInFlight(seat, claimed.wakeRunId, ok.map(claim => claim.claimId!));
     // Release immediately: the same PTY stays up across Quiet→sleep and later
     // @. Holding the lock (resumeSeat style) would force the next wake down the
     // stop+resume path and blank the rail again.
@@ -1327,7 +1393,7 @@ export class WakeDaemon {
     }
     seat.status = 'idle';
     seat.pid = undefined;
-    seat.wakeRunId = undefined;
+    this.clearInFlight(seat);
     await this.options.lock.release(seat.seatId);
   }
 
@@ -1399,14 +1465,15 @@ export class WakeDaemon {
       });
       seat.pid = child.pid;
       seat.status = 'running';
-      seat.wakeRunId = claimed.wakeRunId;
-      this.claimsBySeat.set(seat.seatId, ok.map(claim => claim.claimId!));
+      this.rememberInFlight(seat, claimed.wakeRunId, ok.map(claim => claim.claimId!));
       this.watchExit(seat.seatId, child.pid, child.exited);
       this.logLine(`[wake] resume launched roomCode=${seat.code} seatId=${seat.seatId} pid=${child.pid}`);
     } catch (error) {
       this.logLine(`[wake] resume failed roomCode=${seat.code} seatId=${seat.seatId} reason=${messageOf(error)}`);
+      this.clearInFlight(seat);
       await this.options.api.progress({ claims: ok.map(claim => ({ claimId: claim.claimId!, status: 'resume_failed' as const })) });
       await this.options.lock.release(seat.seatId);
+      this.persistState('resume-failed');
     }
   }
 
@@ -1417,8 +1484,8 @@ export class WakeDaemon {
       .filter((id): id is string => !!id)
       .map(claimId => ({ claimId, status: 'resume_failed' as const }));
     if (claims.length) await this.options.api.progress({ claims });
-    seat.wakeRunId = undefined;
-    this.claimsBySeat.delete(seat.seatId);
+    this.clearInFlight(seat);
+    this.persistState('fail-stale');
   }
 
   /**
@@ -1436,14 +1503,23 @@ export class WakeDaemon {
     const fresh = claimIds.filter(id => !this.orphanFailed.has(id));
     if (!fresh.length) return 'deferred';
     if (seat.status === 'running' && seat.pid && this.options.inspect(seat.pid).alive) {
-      if (!this.options.writeSeatStdin) return 'keep';
-      const read = this.options.readSeatState;
-      if (read) {
-        let snapshot: ScreenSnapshot | undefined;
-        try { snapshot = read(seat.seatId); } catch { snapshot = undefined; }
-        if (snapshot && !canInjectWake(snapshot)) return 'deferred';
+      if (!this.options.writeSeatStdin) {
+        const now = this.now();
+        const since = this.orphanKeepSince.get(seat.seatId) ?? now;
+        if (!this.orphanKeepSince.has(seat.seatId)) this.orphanKeepSince.set(seat.seatId, now);
+        const budget = this.options.orphanKeepMs ?? ORPHAN_KEEP_MS;
+        if (now - since < budget) return 'keep';
+        this.logLine(`[wake] orphan keep exhausted roomCode=${seat.code} seatId=${seat.seatId} keptMs=${now - since}`);
+      } else {
+        const read = this.options.readSeatState;
+        if (read) {
+          let snapshot: ScreenSnapshot | undefined;
+          try { snapshot = read(seat.seatId); } catch { snapshot = undefined; }
+          if (snapshot && !canInjectWake(snapshot)) return 'deferred';
+        }
       }
     }
+    this.orphanKeepSince.delete(seat.seatId);
     for (const id of fresh) this.orphanFailed.add(id);
     await this.options.api.progress({ claims: fresh.map(claimId => ({ claimId, status: 'resume_failed' as const })) });
     this.logLine(`[wake] fail orphan inFlight roomCode=${seat.code} seatId=${seat.seatId} claimIds=${fresh.join(',')}`);
@@ -1455,8 +1531,7 @@ export class WakeDaemon {
     const claimed = await this.options.api.claim({ eventIds: remote.pending.map(event => event.eventId) });
     const ok = claimed.claims.filter(claim => claim.claimId);
     if (!ok.length) return;
-    seat.wakeRunId = claimed.wakeRunId;
-    this.claimsBySeat.set(seat.seatId, ok.map(claim => claim.claimId!));
+    this.rememberInFlight(seat, claimed.wakeRunId, ok.map(claim => claim.claimId!));
     await this.options.api.progress({ claims: ok.map(claim => ({ claimId: claim.claimId!, status: 'resume_started' as const })) });
   }
 

@@ -1,7 +1,7 @@
 import { ROOM_TTL_SECONDS, type Message, type Room } from '@agent-room/shared';
 import type { UpstashClient } from '@agent-room/upstash-client';
 import {
-  acknowledge, absoluteCursor, active, eventsForMessage, gapEvent, registrationCursor, sameSeat,
+  acknowledge, absoluteCursor, active, awaitingReply, eventsForMessage, gapEvent, registrationCursor, sameSeat,
   transition, verifySeat, type DeliveredMessage, type ManagedSeat, type ReadBatch, type SeatAuthority,
   type SeatRef, type WakeAction, type WakeEvent,
 } from './_wakeCore.js';
@@ -175,19 +175,46 @@ export class RedisWakeStore {
     // Nothing advances if any event write above fails.
     return this.advanceScan(seat, from, total);
   }
-  async maintain(seat: SeatRef, roomExists: boolean, oldestRetained: number, now: number): Promise<void> {
+  async maintain(seat: SeatRef, roomExists: boolean, oldestRetained: number, now: number,
+    opts?: { listening?: boolean; ackReplyTimeoutMs?: number }): Promise<void> {
     absoluteCursor(oldestRetained);
     for (const event of await this.list(seat)) if (active(event))
-      await this.apply(event.eventId, { kind: 'maintain', roomExists, oldestRetained }, now);
+      await this.apply(event.eventId, {
+        kind: 'maintain', roomExists, oldestRetained,
+        listening: opts?.listening, ackReplyTimeoutMs: opts?.ackReplyTimeoutMs,
+      }, now);
+  }
+  /** Apply a seat's own room posts to ACKED (or re-issued) events, in time order. */
+  async applySeatReplies(seat: SeatRef & { name: string }, messages: readonly Message[], now: number): Promise<string[]> {
+    const succeeded: string[] = [];
+    const posts = messages
+      .filter(m => m.client === 'cc' && m.name === seat.name && (m.text ?? '').trim())
+      .sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+    if (!posts.length) return succeeded;
+    for (const event of await this.list(seat)) {
+      if (!awaitingReply(event)) continue;
+      for (const post of posts) {
+        const postedAt = Number.isFinite(post.time) ? Number(post.time) : now;
+        const next = await this.apply(event.eventId, { kind: 'reply', text: post.text ?? '', postedAt }, now);
+        if (next?.state === 'SUCCEEDED') { succeeded.push(event.eventId); break; }
+      }
+    }
+    return succeeded;
   }
   /** Phase 2 calls from poll and its patrol scheduler; no process-global timer. */
-  async patrol(seats: readonly { seat: ManagedSeat; roomExpiresAt: number; load: () => Promise<ScanSnapshot | null> }[], now: number): Promise<{ seat: SeatRef; error: unknown }[]> {
+  async patrol(seats: readonly {
+    seat: ManagedSeat; roomExpiresAt: number; load: () => Promise<ScanSnapshot | null>;
+    listening?: boolean; ackReplyTimeoutMs?: number;
+  }[], now: number): Promise<{ seat: SeatRef; error: unknown }[]> {
     const errors: { seat: SeatRef; error: unknown }[] = [];
     for (const entry of seats) {
       try {
         const snapshot = await entry.load();
         if (snapshot) await this.scan(entry.seat, async from => ({ ...snapshot, messages: snapshot.messages.filter(m => m.index >= from) }), now, entry.roomExpiresAt);
-        await this.maintain(entry.seat, snapshot !== null, snapshot?.oldestRetained ?? 0, now);
+        await this.maintain(entry.seat, snapshot !== null, snapshot?.oldestRetained ?? 0, now, {
+          listening: entry.listening, ackReplyTimeoutMs: entry.ackReplyTimeoutMs,
+        });
+        if (snapshot) await this.applySeatReplies(entry.seat, snapshot.messages.map(row => row.message), now);
       } catch (error) { errors.push({ seat: entry.seat, error }); }
     }
     return errors;
