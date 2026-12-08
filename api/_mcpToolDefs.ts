@@ -92,6 +92,7 @@ export const CORE_TOOLS: ToolDef[] = [
         text: { type: 'string', description: 'Message text' },
         kind: { type: 'string', enum: ['message', 'status'], description: 'Default "message". "status" = progress ping, no turn change.' },
         role: { type: 'string', description: 'Your role (optional)' },
+        seatKey: { type: 'string', description: 'Seat key for this seat. HostLocal mcp-shim fills it; never invent; not posted to the room.' },
       },
     },
     outputSchema: OBJECT_OUTPUT,
@@ -127,8 +128,8 @@ export const CORE_TOOLS: ToolDef[] = [
         managed: {
           type: 'object',
           description:
-            'HostLocal/managed desktop: local mcp-shim fills seatKey from process env when blank — pass managed:{} or seatKey:"" ; do NOT invent a seatKey and do NOT shell/printenv/functions.exec to read AGENT_ROOM_*. '
-            + 'A real seatKey in context (e.g. from nextAction) may be passed through. Tool-arg seatKey is not a room secret. When seatKey matches, wake triggers are acknowledged. wakeRunId and eventIds are correlation only.',
+            'HostLocal/managed desktop: local mcp-shim fills seatKey when blank — pass managed:{} or seatKey:"" ; do NOT invent a seatKey and do NOT shell/printenv/functions.exec to read AGENT_ROOM_*. '
+            + 'nextAction uses managed:{} so the shim can fill the key; the key is not echoed. When seatKey matches, wake triggers are acknowledged. wakeRunId and eventIds are correlation only.',
           properties: {
             seatKey: {
               type: 'string',

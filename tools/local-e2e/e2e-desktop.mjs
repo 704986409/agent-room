@@ -18,14 +18,15 @@ function serve() {
   d.stdout.on('data', x => dlog += x); d.stderr.on('data', x => dlog += x);
   return new Promise((res, rej) => { const t = setInterval(() => { const m = /control: (\S+)/.exec(dlog.split('\n').filter(l => l.startsWith('control:')).pop() ?? ''); if (m) { clearInterval(t); res({ d, url: m[1] }); } }, 100); setTimeout(() => rej(new Error('no control url\n' + dlog)), 10000); });
 }
-async function ctl(base, path, body) { const u = new URL(base); const tok = u.searchParams.get('t'); const r = await fetch(`${u.origin}${path}`, { method: body ? 'POST' : 'GET', headers: { 'x-agent-room-control': tok, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, ...(await r.json().catch(() => ({}))) }; }
+function controlToken(base) { const u = new URL(base); const hash = u.hash.startsWith('#') ? u.hash.slice(1) : ''; return new URLSearchParams(hash).get('t'); }
+async function ctl(base, path, body) { const u = new URL(base); const tok = controlToken(base); const r = await fetch(`${u.origin}${path}`, { method: body ? 'POST' : 'GET', headers: { 'x-agent-room-control': tok, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, ...(await r.json().catch(() => ({}))) }; }
 async function waitEvent(seatId, n) { for (let i = 0; i < 70; i++) { await sleep(1000); const keys = rc('--scan', '--pattern', `wake-evt:wk:*:${seatId}`).split('\n').filter(Boolean); const ok = keys.filter(k => JSON.parse(rc('GET', k)).state === 'SUCCEEDED').length; if (ok >= n) return true; } return false; }
 
 await web('/api/account/login', { username: adm.ADMIN_USER, password: adm.ADMIN_PASS });
 let { d, url } = await serve();
 check('1.daemon-serves-control-page-unpaired', (await fetch(url)).status === 200, url.replace(/t=.*/, 't=***'));
 check('1b.control-rejects-no-token', (await fetch(new URL(url).origin + '/api/status')).status === 401);
-check('1c.control-rejects-foreign-origin', (await fetch(url.replace('/?', '/api/status?'), { headers: { origin: 'https://evil.example' } })).status === 403);
+check('1c.control-rejects-foreign-origin', (await fetch(new URL(url).origin + '/api/status', { headers: { origin: 'https://evil.example', 'x-agent-room-control': controlToken(url) } })).status === 403);
 const ps = await web('/api/device/pair-start');
 check('2.pair-start', ps.status === 201 && !!ps.pairingCode);
 const pr = await ctl(url, '/api/pair', { pairingCode: ps.pairingCode });

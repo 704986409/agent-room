@@ -860,28 +860,28 @@ fn control_origin_and_token(control_url: &str) -> Result<(String, String), Strin
     }
     let port = &rest[..port_len];
     let after = &rest[port_len..];
-    let query = if let Some((path, query)) = after.split_once('?') {
-        if !(path.is_empty() || path.starts_with('/')) {
-            return Err("控制页地址无效".into());
-        }
-        query.split('#').next().unwrap_or("")
-    } else {
-        return Err("控制页地址缺少令牌".into());
-    };
-    let token = form_param(query, "t")
+    let (path_and_query, fragment) = after.split_once('#').unwrap_or((after, ""));
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    if !(path.is_empty() || path.starts_with('/')) {
+        return Err("控制页地址无效".into());
+    }
+    // New URLs put the token in the fragment. Persisted `?t=` still parses.
+    let token = form_param(fragment, "t")
         .filter(|token| !token.is_empty())
+        .or_else(|| form_param(query, "t").filter(|token| !token.is_empty()))
         .ok_or_else(|| "控制页地址缺少令牌".to_string())?;
     Ok((format!("{prefix}{port}"), token))
 }
 
-/// Same query shape as `buildPopoutControlUrl` / settings.html `buildPopoutUrl`.
+/// Same shape as `buildPopoutControlUrl` / settings.html `buildPopoutUrl`.
+/// Token stays in the fragment so the request URL does not carry it.
 fn managed_terminal_popout_url(control_url: &str, seat_id: &str) -> Result<String, String> {
     let seat_id = validate_managed_seat_id(seat_id)?;
     let (origin, token) = control_origin_and_token(control_url)?;
     Ok(format!(
-        "{origin}/?t={}&terminal={}&popout=1",
-        query_encode(&token),
+        "{origin}/?terminal={}&popout=1#t={}",
         query_encode(seat_id),
+        query_encode(&token),
     ))
 }
 
@@ -1249,7 +1249,7 @@ fn for_node_argv(path: PathBuf) -> PathBuf {
 }
 
 /// `{ "port", "token" }` from the daemon's `control.json` →
-/// `http://127.0.0.1:<port>/?t=<token>` (same shape as stdout `control: `).
+/// `http://127.0.0.1:<port>/#t=<token>` (same shape as stdout `control: `).
 /// `None` when a field is missing, the port is out of range, or the token is empty.
 fn control_url_from_json(text: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -1265,7 +1265,7 @@ fn control_url_from_json(text: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "http://127.0.0.1:{port}/?t={}",
+        "http://127.0.0.1:{port}/#t={}",
         query_encode(token)
     ))
 }
@@ -1299,19 +1299,21 @@ fn http_status_is_ok(head: &str) -> bool {
     version.starts_with("HTTP/1.") && status == "200"
 }
 
-/// GET `/api/terminals?t=` on the control URL. That route already exists and
-/// rejects a bad token with 401. Only HTTP 200 counts as a live daemon.
+/// GET `/api/terminals` with header `x-agent-room-control`. That route already
+/// exists and rejects a bad token with 401. Only HTTP 200 counts as a live daemon.
 fn probe_control_alive(control_url: &str) -> bool {
     let Ok((origin, token)) = control_origin_and_token(control_url) else {
         return false;
     };
+    if token.chars().any(|c| c == '\r' || c == '\n') {
+        return false;
+    }
     let Some(addr) = control_loopback_addr(&origin) else {
         return false;
     };
-    let path = format!("/api/terminals?t={}", query_encode(&token));
     let host = origin.trim_start_matches("http://");
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+        "GET /api/terminals HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: application/json\r\nx-agent-room-control: {token}\r\n\r\n"
     );
     let timeout = Duration::from_secs(2);
     let mut stream = match std::net::TcpStream::connect_timeout(&addr, timeout) {
@@ -1865,7 +1867,7 @@ mod tests {
 
     #[test]
     fn terminal_boot_data_url_paints_seat_then_replaces_control_url() {
-        let control = "http://127.0.0.1:17421/?t=secret-token&terminal=st_abc&popout=1";
+        let control = "http://127.0.0.1:17421/?terminal=st_abc&popout=1#t=secret-token";
         let data = terminal_boot_data_url("st_abc", control);
         assert!(data.starts_with("data:text/html;charset=utf-8,"));
         let html = percent_decode(data.strip_prefix("data:text/html;charset=utf-8,").unwrap());
@@ -1883,7 +1885,7 @@ mod tests {
         assert!(!origin_lit.contains("secret-token"));
 
         let escaped =
-            terminal_boot_data_url("a<b>&\"c", "http://127.0.0.1:9/?t=t&terminal=a&popout=1");
+            terminal_boot_data_url("a<b>&\"c", "http://127.0.0.1:9/?terminal=a&popout=1#t=t");
         let escaped_html = percent_decode(
             escaped
                 .strip_prefix("data:text/html;charset=utf-8,")
@@ -1896,7 +1898,7 @@ mod tests {
     #[test]
     fn control_origin_label_drops_token_and_truncates() {
         assert_eq!(
-            control_origin_label("http://127.0.0.1:17421/?t=secret&terminal=s&popout=1"),
+            control_origin_label("http://127.0.0.1:17421/?terminal=s&popout=1#t=secret"),
             "http://127.0.0.1:17421"
         );
         assert_eq!(
@@ -2058,8 +2060,10 @@ mod tests {
 
     #[test]
     fn managed_terminal_url_matches_settings_popout() {
-        let url = open_managed_terminal_url(Some("http://127.0.0.1:17421/?t=abc"), "s1").unwrap();
-        assert_eq!(url, "http://127.0.0.1:17421/?t=abc&terminal=s1&popout=1");
+        let url = open_managed_terminal_url(Some("http://127.0.0.1:17421/#t=abc"), "s1").unwrap();
+        assert_eq!(url, "http://127.0.0.1:17421/?terminal=s1&popout=1#t=abc");
+        let legacy = open_managed_terminal_url(Some("http://127.0.0.1:17421/?t=abc"), "s1").unwrap();
+        assert_eq!(legacy, "http://127.0.0.1:17421/?terminal=s1&popout=1#t=abc");
         let local = open_managed_terminal_url(
             Some("http://localhost:17421/?t=tok&extra=1"),
             " st_06eb2797 ",
@@ -2067,12 +2071,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             local,
-            "http://localhost:17421/?t=tok&terminal=st_06eb2797&popout=1"
+            "http://localhost:17421/?terminal=st_06eb2797&popout=1#t=tok"
         );
         let encoded = managed_terminal_popout_url("http://127.0.0.1:9/?t=a%26b", "seat-1").unwrap();
         assert_eq!(
             encoded,
-            "http://127.0.0.1:9/?t=a%26b&terminal=seat-1&popout=1"
+            "http://127.0.0.1:9/?terminal=seat-1&popout=1#t=a%26b"
         );
     }
 
@@ -2095,12 +2099,12 @@ mod tests {
     #[test]
     fn control_json_builds_daemon_control_url() {
         let url = control_url_from_json(r#"{"port":17421,"token":"abc"}"#).unwrap();
-        assert_eq!(url, "http://127.0.0.1:17421/?t=abc");
+        assert_eq!(url, "http://127.0.0.1:17421/#t=abc");
         let pretty =
             control_url_from_json("{\n  \"port\": 17421,\n  \"token\": \"deadbeef\"\n}\n").unwrap();
-        assert_eq!(pretty, "http://127.0.0.1:17421/?t=deadbeef");
+        assert_eq!(pretty, "http://127.0.0.1:17421/#t=deadbeef");
         let pop = open_managed_terminal_url(Some(&url), "st_1").unwrap();
-        assert_eq!(pop, "http://127.0.0.1:17421/?t=abc&terminal=st_1&popout=1");
+        assert_eq!(pop, "http://127.0.0.1:17421/?terminal=st_1&popout=1#t=abc");
     }
 
     #[test]
@@ -2119,7 +2123,7 @@ mod tests {
     #[test]
     fn control_json_round_trips_encoded_token() {
         let url = control_url_from_json(r#"{"port":9,"token":"a/b"}"#).unwrap();
-        assert_eq!(url, "http://127.0.0.1:9/?t=a%2Fb");
+        assert_eq!(url, "http://127.0.0.1:9/#t=a%2Fb");
         let (origin, token) = control_origin_and_token(&url).unwrap();
         assert_eq!(origin, "http://127.0.0.1:9");
         assert_eq!(token, "a/b");
@@ -2141,7 +2145,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             persisted_control_url(&dir).as_deref(),
-            Some("http://127.0.0.1:17421/?t=abc")
+            Some("http://127.0.0.1:17421/#t=abc")
         );
         assert!(persisted_control_url(&dir.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2177,17 +2181,17 @@ mod tests {
     fn probe_accepts_live_terminals_and_rejects_dead_or_unauthorized() {
         let port = serve_status("200 OK");
         assert!(probe_control_alive(&format!(
-            "http://127.0.0.1:{port}/?t=abc"
+            "http://127.0.0.1:{port}/#t=abc"
         )));
         let denied = serve_status("401 Unauthorized");
         assert!(!probe_control_alive(&format!(
-            "http://127.0.0.1:{denied}/?t=abc"
+            "http://127.0.0.1:{denied}/#t=abc"
         )));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = listener.local_addr().unwrap().port();
         drop(listener);
         assert!(!probe_control_alive(&format!(
-            "http://127.0.0.1:{closed}/?t=abc"
+            "http://127.0.0.1:{closed}/#t=abc"
         )));
         assert!(!probe_control_alive("http://127.0.0.1:1/"));
     }

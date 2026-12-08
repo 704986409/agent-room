@@ -200,6 +200,8 @@ describe('addressedYou', () => {
     expect(managed.nextAction.instruction).not.toContain('Managed seat:');
     const catchUp = await listen({ timeoutMs: 0, managed: { seatKey: 'seat-key-fixed' } });
     expect(catchUp.hint).toContain('若这条@还没确认：先短确认再完整回复，各一次。');
+    expect(JSON.stringify(managed)).not.toContain('seat-key-fixed');
+    expect(JSON.stringify(catchUp)).not.toContain('seat-key-fixed');
     expect(catchUp.nextAction.instruction).toContain('先短确认再完整回复，各一次。');
     const plain = await listen({ timeoutMs: 1000 });
     expect(plain.hint).not.toContain('Managed seat:');

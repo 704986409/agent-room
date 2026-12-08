@@ -1,3 +1,6 @@
+import { createServer } from 'node:http';
+import WebSocket from 'ws';
+import type { AddressInfo } from 'node:net';
 import { chmod, mkdtemp, readFile, stat, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -20,6 +23,8 @@ import {
   windowsHookInvocation,
 } from './src/mcpconfig.js';
 import { SecretRegistry } from './src/redact.js';
+import { SeatKeyring } from './src/seatKeys.js';
+import { ptyAvailable, spawnPtySession } from './src/pty.js';
 import { clearAuthCache, getCachedAuth, setCachedAuth } from './src/cliAuth.js';
 import { clearLiveModels, getLiveModels } from './src/modelsList.js';
 import { clearDetectCache } from './src/detectCache.js';
@@ -100,7 +105,9 @@ describe('local control server', () => {
         headers: { origin: 'https://evil.example', 'x-agent-room-control': control.token },
       });
       expect(foreign.status).toBe(403);
-      const status = await fetch(`http://127.0.0.1:${control.port}/api/status?t=${control.token}`);
+      const status = await fetch(`http://127.0.0.1:${control.port}/api/status`, {
+        headers: { 'x-agent-room-control': control.token },
+      });
       expect(status.status).toBe(200);
       const body = await status.json() as { paired: boolean; auth: string; seats: unknown[]; adapters: { id: string; version?: string; models: string[] }[] };
       expect(body).toMatchObject({
@@ -112,7 +119,7 @@ describe('local control server', () => {
       expect(body.adapters[0]).toMatchObject({ id: 'codex', version: 'codex-cli 0.162', models: ['default', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol'] });
       expect(JSON.stringify(body)).not.toContain('control-secret-value');
 
-      const page = await fetch(`http://127.0.0.1:${control.port}/?t=${control.token}`);
+      const page = await fetch(`http://127.0.0.1:${control.port}/`);
       expect(page.status).toBe(200);
       const html = await page.text();
       expect(html).toContain('绑定本机');
@@ -244,7 +251,9 @@ describe('local control server', () => {
       });
       expect(statusForeign.status).toBe(403);
 
-      const rooms = await fetch(`http://127.0.0.1:${control.port}/api/desktop/rooms?t=${control.token}`);
+      const rooms = await fetch(`http://127.0.0.1:${control.port}/api/desktop/rooms`, {
+        headers: { 'x-agent-room-control': control.token },
+      });
       expect(rooms.status).toBe(200);
       const listed = await rooms.json() as { rooms: { code: string; inviteCode?: string; names: string[] }[] };
       expect(listed.rooms).toEqual(expect.arrayContaining([
@@ -1243,6 +1252,155 @@ describe('seat key rotation route', () => {
       expect(dumped).not.toContain(daemon.keyring.fingerprint(after));
     } finally {
       await control.close();
+    }
+  });
+
+  it('rejects query credentials, binds /mcp-shim to the verified seat, and takes the control token from a header or websocket subprotocol', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-shim-'));
+    const hits: string[] = [];
+    const upstream = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        hits.push(body);
+        let id: unknown = 1;
+        try { id = (JSON.parse(body) as { id?: unknown }).id; } catch { /* keep */ }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { ok: true } }));
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+    const seats = [
+      { seatId: 'st_a', code: 'ROOM-A', name: 'alpha', adapterId: 'codex', cwd: directory, status: 'idle' as const, roomInstanceId: 'ri' },
+      { seatId: 'st_b', code: 'ROOM-A', name: 'beta', adapterId: 'codex', cwd: directory, status: 'idle' as const, roomInstanceId: 'ri' },
+    ];
+    const secrets = new SecretRegistry();
+    const daemon = new WakeDaemon({
+      api: {
+        async register() { return { roomInstanceId: 'ri', seatId: 'st', scanFrom: 0 }; },
+        async poll() { return { seats: [] }; },
+        async claim() { return { wakeRunId: 'wr', claims: [] }; },
+        async renew() { return {}; },
+        async progress() { return {}; },
+      },
+      adapters: new Map(),
+      state: { seats },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      secrets,
+    });
+    const keyA = daemon.seatKeyFor(seats[0]!);
+    const keyB = daemon.seatKeyFor(seats[1]!);
+    const other = new SeatKeyring().derive({ roomId: 'ri', seatId: 'st_a', agentId: 'codex' });
+    const control = await startControlServer({
+      daemon,
+      credentials: new MemoryCredentialStore(),
+      statePath: join(directory, 'daemon.json'),
+      stateDir: directory,
+      server: `http://127.0.0.1:${upstreamPort}`,
+      adapters: new Map(),
+      secrets,
+      log: new DaemonLog(secrets),
+      home: directory,
+      run: async () => { throw new Error('unexpected command'); },
+      getToken: async () => '',
+      setToken: () => {},
+    });
+    const call = async (key: string, tool: string, args: Record<string, unknown>, query = '') => {
+      const response = await fetch(`http://127.0.0.1:${control.port}/mcp-shim${query}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(key ? { authorization: `Bearer ${key}` } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: tool, arguments: args } }),
+      });
+      const text = await response.text();
+      return { status: response.status, body: text ? JSON.parse(text) as { error?: { message?: string }; result?: unknown } : null };
+    };
+    const wsStatus = (path: string, protocols?: string[]) => new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${control.port}${path}`, protocols);
+      const timer = setTimeout(() => { ws.terminate(); reject(new Error('ws timeout')); }, 3000);
+      let settled = false;
+      const finish = (code: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(code);
+      };
+      ws.on('open', () => { ws.close(); finish(101); });
+      ws.on('unexpected-response', (_req, res) => { res.resume(); finish(res.statusCode ?? 0); });
+      ws.on('error', (error) => { if (!settled) { settled = true; clearTimeout(timer); reject(error); } });
+    });
+    try {
+      const leaked = await call(keyA, 'room_send', { text: 'hi' }, `?sk=${encodeURIComponent(keyA)}`);
+      expect(leaked.status).toBe(400);
+      expect(leaked.body).toEqual({ error: 'credentials_in_query_rejected' });
+      expect(hits).toEqual([]);
+
+      expect((await call('', 'room_send', { name: 'alpha', text: 'hi' })).status).toBe(401);
+      expect((await call('not-a-seat-key', 'room_send', { name: 'alpha', text: 'hi' })).body).toEqual({ error: 'mcp_shim_unauthorized' });
+      expect((await call(other, 'room_send', { name: 'alpha', text: 'hi' })).status).toBe(401);
+      expect(hits).toEqual([]);
+
+      const mismatchSend = await call(keyA, 'room_send', { name: 'beta', text: 'hi' });
+      expect(mismatchSend.status).toBe(200);
+      expect(mismatchSend.body).toMatchObject({ error: { message: 'seat_mismatch' } });
+      expect(JSON.stringify(mismatchSend.body)).not.toContain(keyA);
+      const mismatchListen = await call(keyA, 'room_listen', { name: 'beta', since: 0 });
+      expect(mismatchListen.body).toMatchObject({ error: { message: 'seat_mismatch' } });
+      const mismatchOtherKey = await call(keyB, 'room_send', { name: 'alpha', text: 'hi' });
+      expect(mismatchOtherKey.body).toMatchObject({ error: { message: 'seat_mismatch' } });
+      expect(hits).toEqual([]);
+
+      const filled = await call(keyA, 'room_send', { text: 'hello' });
+      expect(filled.body).toMatchObject({ result: { ok: true } });
+      const sent = JSON.parse(hits[0]!) as { params: { arguments: Record<string, unknown> } };
+      expect(sent.params.arguments).toMatchObject({ code: 'ROOM-A', name: 'alpha', text: 'hello', seatKey: keyA });
+
+      const listen = await call(keyA, 'room_listen', { since: 1 });
+      const listened = JSON.parse(hits[1]!) as { params: { arguments: { name: string; managed: { seatKey: string } } } };
+      expect(listened.params.arguments.name).toBe('alpha');
+      expect(listened.params.arguments.managed.seatKey).toBe(keyA);
+      expect(listen.body).toMatchObject({ result: { ok: true } });
+
+      daemon.keyring.rotate();
+      expect((await call(keyA, 'room_send', { text: 'after' })).status).toBe(401);
+      expect(hits).toHaveLength(2);
+
+      const queryToken = await fetch(`http://127.0.0.1:${control.port}/api/status?t=${encodeURIComponent(control.token)}`);
+      expect(queryToken.status).toBe(400);
+      expect(await queryToken.json()).toEqual({ error: 'credentials_in_query_rejected' });
+      const header = await fetch(`http://127.0.0.1:${control.port}/api/status`, {
+        headers: { 'x-agent-room-control': control.token },
+      });
+      expect(header.status).toBe(200);
+
+      expect(await wsStatus(`/api/terminals/st_a/ws?t=${encodeURIComponent(control.token)}`)).toBe(400);
+      const authed = await wsStatus('/api/terminals/st_a/ws', [
+        'agent-room-control',
+        `agent-room-control.${control.token}`,
+      ]);
+      expect(authed).toBe(404);
+
+      if (ptyAvailable()) {
+        const session = spawnPtySession({
+          seatId: 'st_ws', command: 'sleep', args: ['30'], cwd: directory, env: { PATH: process.env.PATH ?? '' },
+        });
+        try {
+          expect(await wsStatus('/api/terminals/st_ws/ws', [
+            'agent-room-control',
+            `agent-room-control.${control.token}`,
+          ])).toBe(101);
+        } finally {
+          session.kill();
+        }
+      }
+    } finally {
+      await control.close();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
   });
 });

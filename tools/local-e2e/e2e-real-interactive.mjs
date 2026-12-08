@@ -74,7 +74,7 @@ if (!m) {
   process.exit(1);
 }
 const url = new URL(m[1]);
-const tok = url.searchParams.get('t');
+const tok = new URLSearchParams(url.hash.startsWith('#') ? url.hash.slice(1) : '').get('t');
 note('daemon-control', true, { detail: url.origin, ms: Date.now() - t0 });
 
 const ctl = async (p, body) => {

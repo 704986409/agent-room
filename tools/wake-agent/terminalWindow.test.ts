@@ -25,9 +25,10 @@ describe('terminalWindow helpers', () => {
     const path = buildPopoutControlPath('seat-9', 'tok');
     expect(path).toContain('popout=1');
     expect(path).toContain('terminal=seat-9');
-    expect(path).toContain('t=tok');
+    expect(path).toContain('#t=tok');
+    expect(path.startsWith('/?terminal=')).toBe(true);
     expect(buildPopoutControlUrl('http://127.0.0.1:17421', 's1', 'abc')).toBe(
-      'http://127.0.0.1:17421/?t=abc&terminal=s1&popout=1',
+      'http://127.0.0.1:17421/?terminal=s1&popout=1#t=abc',
     );
   });
 

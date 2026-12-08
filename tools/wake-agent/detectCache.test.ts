@@ -107,7 +107,9 @@ describe('GET /api/status uses detect cache', () => {
     });
     try {
       const started = Date.now();
-      const status = await fetch(`http://127.0.0.1:${control.port}/api/status?t=${control.token}`);
+      const status = await fetch(`http://127.0.0.1:${control.port}/api/status`, {
+        headers: { 'x-agent-room-control': control.token },
+      });
       const elapsed = Date.now() - started;
       expect(status.status).toBe(200);
       const body = await status.json() as { adapters: { id: string; installed: boolean; version?: string; path?: string; models: string[] }[] };

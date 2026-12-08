@@ -7,7 +7,6 @@ describe('firstRunPrompt', () => {
       code: 'HK4-TZQ-FWQ',
       name: '开发工程师',
       readFrom: 3,
-      seatKey: 'seat-key-secret',
       rulesPath: 'D:/Agent Room/rooms/rules.md',
     });
     expect(prompt).toContain('本座位已由本机托管进房');
@@ -41,18 +40,19 @@ describe('firstRunPrompt', () => {
     expect(launchPrompt('HK4-TZQ-FWQ', '开发工程师')).toContain('room_join({');
   });
 
-  it('legacy without paths still embeds seatKey for older installs/tests', () => {
+  it('legacy without paths tells the model to pass an empty seatKey for the shim', () => {
     const prompt = firstRunPrompt({
       code: 'HK4-TZQ-FWQ',
       name: '开发工程师',
       readFrom: 3,
-      seatKey: 'seat-key-secret',
     });
     expect(prompt).toContain('room_listen');
     expect(prompt).toContain('room_sleep');
-    expect(prompt).toContain('managed: { seatKey: "seat-key-secret" }');
+    expect(prompt).toContain('managed: {}');
+    expect(prompt).toContain('seatKey: ""');
     expect(prompt).toContain('since: 3');
     expect(prompt).toContain('AGENT_ROOM_SEAT_KEY');
+    expect(prompt).not.toContain('seat-key-secret');
   });
 });
 
@@ -62,13 +62,11 @@ describe('reuseWakePrompt', () => {
       code: 'HK4-TZQ-FWQ',
       name: '开发工程师',
       readFrom: 12,
-      seatKey: 'seat-key-secret',
     });
     const full = wakePrompt({
       code: 'HK4-TZQ-FWQ',
       name: '开发工程师',
       readFrom: 12,
-      seatKey: 'seat-key-secret',
     });
     expect(short).toBe('执行唤醒监听，动作游标=12。先短确认再完整回复，各一次。');
     expect(short.length).toBeLessThan(full.length);
@@ -84,7 +82,6 @@ describe('agy rulesPath prompts', () => {
       code: 'K33-2ZY-ZJD',
       name: 'agy',
       readFrom: 3,
-      seatKey: 'seat-key-secret',
       rulesPath: 'D:/Agent Room/rooms/rules.md',
       mcpServer: 'agent-room',
     });
@@ -92,7 +89,6 @@ describe('agy rulesPath prompts', () => {
       code: 'K33-2ZY-ZJD',
       name: 'agy',
       readFrom: 4,
-      seatKey: 'seat-key-secret',
       rulesPath: '/rooms/rules.md',
       mcpServer: 'agent-room',
     });
@@ -140,7 +136,6 @@ describe('wakePrompt with paths', () => {
       code: 'ABC',
       name: 'codex-a',
       readFrom: 4,
-      seatKey: 'seat-key-secret',
       rulesPath: '/rooms/rules.md',
       gap: [1, 3],
     });
@@ -179,7 +174,6 @@ describe('wake trigger cleaning', () => {
   it('keeps the inject on one line, quotes the trigger, and still uses readFrom as since', () => {
     const line = reuseWakePrompt({
       readFrom: 12,
-      seatKey: 'seat-key-secret',
       triggers: [{ index: 9, name: 'Host\n', text: 'ping\x1b[201~\nyou' }],
     });
     expect(line).not.toMatch(/[\r\n]/);
@@ -213,7 +207,6 @@ describe('wake trigger cleaning', () => {
       code: 'K33-2ZY-ZJD',
       name: 'agy',
       readFrom: 4,
-      seatKey: 'seat-key-secret',
       rulesPath: '/rooms/rules.md',
       mcpServer: 'agent-room',
       triggers: [{ index: 3, name: '杰', text: '看一下' }],

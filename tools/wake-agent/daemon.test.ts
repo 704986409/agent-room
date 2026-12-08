@@ -141,7 +141,9 @@ describe('wake daemon', () => {
     expect(child.calls[0]!.args).toContain('suppress_unstable_features_warning=true');
     expect(child.calls[0]!.args).toContain('mcp_servers.agent-room.default_tools_approval_mode="approve"');
     const key = daemon.seatKeyFor(seat);
-    expect(child.calls[0]!.args.at(-1)).toContain(`seatKey: ${JSON.stringify(key)}`);
+    expect(child.calls[0]!.args.at(-1)).toContain('managed: {}');
+    expect(child.calls[0]!.args.at(-1)).toContain('seatKey: ""');
+    expect(child.calls[0]!.args.at(-1)).not.toContain(key);
     expect(child.calls[0]!.args.at(-1)).not.toContain('super-secret-key');
     expect(child.calls[0]!.args.at(-1)).toContain('AGENT_ROOM_SEAT_KEY');
     expect(child.calls[0]!.args.at(-1)).toContain('AGENT_ROOM_CURSOR');
@@ -160,7 +162,6 @@ describe('wake daemon', () => {
     expect((await stat(path)).mode & 0o777).toBe(0o600);
     expect(logs.join('\n')).not.toContain('super-secret-key');
     expect(logs.join('\n')).not.toContain(key);
-    expect(logs.join('\n')).toContain('[redacted]');
     expect(logs.join('\n')).toContain('AGENT_ROOM_SEAT_KEY');
     expect(client.calls).toEqual(['register']);
   });
@@ -201,7 +202,8 @@ describe('wake daemon', () => {
     const promptLog = logs.find(line => line.includes('since: 183'))!;
     expect(promptLog).toContain('第 120–182 条');
     expect(promptLog).not.toContain('secret body');
-    expect(promptLog).toContain('seatKey: "[redacted]"');
+    expect(promptLog).toContain('managed: {}');
+    expect(promptLog).toContain('seatKey: ""');
     expect(promptLog).not.toContain(daemon.seatKeyFor(daemon.seats[0]!));
     expect(promptLog).not.toContain('AGENT_ROOM_SEAT_KEY');
     expect(promptLog).not.toContain('super-secret');
@@ -252,12 +254,13 @@ describe('wake daemon', () => {
       : { alive: true, cmdline: 'nginx' }, 'codex');
     expect(reconciled.seats[0]).toMatchObject({ status: 'running', pid: 9 });
     expect(reconciled.seats[1]).toMatchObject({ status: 'idle', pid: undefined });
-    const prompt = wakePrompt({ code: 'ABC', name: 'codex-a', readFrom: 4, seatKey: 'seat-key-secret' });
+    const prompt = wakePrompt({ code: 'ABC', name: 'codex-a', readFrom: 4 });
     expect(prompt).toContain('since: 4');
     expect(prompt).toContain('MCP 工具已预先批准');
     expect(prompt).toContain('不要等用户在终端里逐个批准');
-    expect(prompt).toContain('managed: { seatKey: "seat-key-secret" }');
-    expect(prompt).toContain('room_sleep({ code: "ABC", name: "codex-a", cursor: <最新 cursor>, seatKey: "seat-key-secret" })');
+    expect(prompt).toContain('managed: {}');
+    expect(prompt).toContain('room_sleep({ code: "ABC", name: "codex-a", cursor: <最新 cursor>, seatKey: "" })');
+    expect(prompt).not.toContain('seat-key-secret');
     expect(prompt).not.toContain('AGENT_ROOM_SEAT_KEY');
     expect(seatLogPath('C:\\Users\\a\\AppData\\Local\\Agent Room\\logs', 'st_a'))
       .toBe('C:\\Users\\a\\AppData\\Local\\Agent Room\\logs\\st_a.log');
@@ -399,7 +402,8 @@ describe('wake daemon', () => {
       expect.any(String),
     ]);
     const resumedKey = daemon.seatKeyFor(daemon.seats.find(seat => seat.seatId === 'st_dead')!);
-    expect(child.calls[0]!.args.at(-1)).toContain(`seatKey: ${JSON.stringify(resumedKey)}`);
+    expect(child.calls[0]!.args.at(-1)).toContain('managed: {}');
+    expect(child.calls[0]!.args.at(-1)).not.toContain(resumedKey);
     expect(child.calls[0]!.args.at(-1)).not.toContain('seat-key-secret');
     expect(child.calls[0]!.args.at(-1)).not.toContain('AGENT_ROOM_SEAT_KEY');
     expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).toBe(resumedKey);
@@ -437,7 +441,8 @@ describe('wake daemon', () => {
     expect(stopped).toEqual([4242]);
     expect(child.calls).toHaveLength(1);
     expect(child.calls[0]!.args[0]).toBe('resume');
-    expect(child.calls[0]!.args.at(-1)).toContain(`seatKey: ${JSON.stringify(daemon.seatKeyFor(daemon.seats[0]!))}`);
+    expect(child.calls[0]!.args.at(-1)).toContain('managed: {}');
+    expect(child.calls[0]!.args.at(-1)).not.toContain(daemon.seatKeyFor(daemon.seats[0]!));
     expect(child.calls[0]!.args.at(-1)).not.toContain('seat-key-secret');
     expect(daemon.seats[0]).toMatchObject({ status: 'running', sessionId: 'thr_9' });
     expect(daemon.seats[0]!.pid).not.toBe(4242);
@@ -902,7 +907,7 @@ describe('state file round trip', () => {
     expect(writes[0]!.data.includes('\r')).toBe(false);
     expect(writes[1]).toEqual({ seatId: 'st_a', data: '\r' });
     expect(writes[0]!.data.length).toBeLessThan(wakePrompt({
-      code: 'ABC-DEF-GHJ', name: 'cursor-a', readFrom: 183, seatKey: 'seat-key-secret',
+      code: 'ABC-DEF-GHJ', name: 'cursor-a', readFrom: 183,
     }).length);
     expect(surface.calls).toContain('resume_started');
     expect(daemon.seats[0]).toMatchObject({ status: 'running', pid: 400, wakeRunId: 'wr_1' });
@@ -1002,7 +1007,7 @@ describe('state file round trip', () => {
     expect(stopped).toEqual([]);
     expect(child.calls).toHaveLength(0);
     const expected = reuseWakePrompt({
-      code: 'ABC-DEF-GHJ', name: 'codex-a', readFrom: 183, seatKey: 'seat-key-secret',
+      code: 'ABC-DEF-GHJ', name: 'codex-a', readFrom: 183,
     });
     expect(expected).toBe('执行唤醒监听，动作游标=183。先短确认再完整回复，各一次。');
     expect(writes).toEqual([`\x1b[200~${expected}\x1b[201~`, '\r']);

@@ -838,7 +838,7 @@ export class WakeDaemon {
         }
       }
       const prompt = firstRunPrompt({
-        code: input.code, name: seatName, readFrom: joined.cursor, seatKey: derived,
+        code: input.code, name: seatName, readFrom: joined.cursor,
         rulesPath,
         mcpServer: input.adapterId === 'agy' ? DEFAULT_MCP_ALIAS : undefined,
       });
@@ -1050,7 +1050,7 @@ export class WakeDaemon {
     return adapter;
   }
 
-  /** Prompt text contains the seatKey. Logs see the redacted copy; the child gets the original. */
+  /** Logs pass through the secret registry. Prompts no longer contain the seat key. */
   private logLine(line: string): void {
     this.options.log?.(this.options.secrets ? this.options.secrets.redact(line) : line);
   }
@@ -1576,7 +1576,7 @@ export class WakeDaemon {
     const seatKey = this.seatKeyFor(seat);
     this.options.secrets?.add(seatKey);
     const prompt = wakePrompt({
-      code: seat.code, name: seat.name, readFrom: claimed.readFrom, gap: claimed.gap, seatKey,
+      code: seat.code, name: seat.name, readFrom: claimed.readFrom, gap: claimed.gap,
       rulesPath: seat.rulesPath,
       mcpServer: seat.adapterId === 'agy' ? DEFAULT_MCP_ALIAS : undefined,
       triggers: claimed.triggers,

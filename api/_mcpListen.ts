@@ -68,13 +68,14 @@ export function quietListenHint(cappedMs: number, code: string, cursor: number):
   return `Quiet for ${cappedMs}ms — normal; quiet ≠ done. ${NEXT_LISTEN(code, cursor)}`;
 }
 
-/** Managed quiet hold: sleep instead of another room_listen. Wake prompt step 3. */
-export function nextSleepAction(code: string, cursor: number, name: string, seatKey: string) {
+/** Managed quiet hold: sleep instead of another room_listen. Wake prompt step 3.
+ *  seatKey is left blank — the HostLocal mcp-shim fills it. Never echo the key. */
+export function nextSleepAction(code: string, cursor: number, name: string) {
   return {
     required: true as const,
     tool: 'room_sleep' as const,
     kind: 'sleep' as const,
-    arguments: { code, name, cursor, seatKey },
+    arguments: { code, name, cursor, seatKey: '' },
   };
 }
 
@@ -83,8 +84,8 @@ export function nextSleepAction(code: string, cursor: number, name: string, seat
 type ListenPrefs = {
   timeoutMs?: number;
   wakeOn?: WakeOn;
-  /** Echo managed seat identity so catch-up → hold keeps seatKey. Never echo timeoutMs:0. */
-  managed?: { seatKey: string };
+  /** This listen was managed. Echo managed:{} so the shim fills seatKey. Never echo the key. */
+  managed?: boolean;
 };
 
 // The arguments here are what the calling agent will actually send next, so
@@ -128,7 +129,7 @@ export const nextListenAction = (
     // timeoutMs:0 here would teach the model to hammer non-blocking listens.
     ...(prefs.timeoutMs && prefs.timeoutMs > 0 ? { timeoutMs: prefs.timeoutMs } : {}),
     ...(prefs.wakeOn ? { wakeOn: prefs.wakeOn } : {}),
-    ...(prefs.managed?.seatKey ? { managed: { seatKey: prefs.managed.seatKey } } : {}),
+    ...(prefs.managed ? { managed: {} } : {}),
   },
   continueUntil: ['room_ended', 'removed', 'host_requested_leave'],
   stay: true,
@@ -186,9 +187,8 @@ export function applyAddressedReply<T>(
   cursor: number,
   name: string | undefined,
   prefs: ListenPrefs = {},
-  /** Hosted seat. Default follows prefs.managed so catch-up keeps working.
-   *  Hold passes this explicitly: its echoed listen prefs do not carry seatKey. */
-  managedAck = Boolean(prefs.managed?.seatKey),
+  /** Hosted seat. Default follows prefs.managed so catch-up keeps working. */
+  managedAck = prefs.managed === true,
 ): { nextAction: T | ReturnType<typeof replyThenListenAction> | undefined; hint: string } {
   if (!nextAction || !addressed || mustWork) return { nextAction, hint };
   const line = replyNowHint(cursor);

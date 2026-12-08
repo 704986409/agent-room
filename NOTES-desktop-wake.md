@@ -185,7 +185,7 @@ Default for managed interactive seats is an **in-app PTY** (`node-pty` via
 - Control API (token auth, same as other control routes):
   - `GET /api/terminals` — active PTY sessions
   - `GET /api/terminals/:seatId` — one session
-  - `WS /api/terminals/:seatId/ws?t=<token>` — stdout frames; client JSON
+  - `WS /api/terminals/:seatId/ws` — token is the WebSocket subprotocol `agent-room-control.<token>` (the server answers `agent-room-control`). stdout frames; client JSON
     `{type:"stdin",data}` / `{type:"resize",cols,rows}`. Closing the socket does
     **not** kill the PTY (supports later pop-out remount). `?kill=1` to kill.
 - Code: `tools/wake-agent/src/terminalMode.ts`, `pty.ts`; `nodeSpawner` in
@@ -196,14 +196,14 @@ Default for managed interactive seats is an **in-app PTY** (`node-pty` via
 ## Embedded terminal pop-out / dock (P1)
 
 - Settings Terminal panel **弹出** opens a Tauri child `WebviewWindow` labeled
-  `terminal-<safeSeatId>` loading `/?t=…&terminal=<seatId>&popout=1` (xterm only).
+  `terminal-<safeSeatId>` loading `/?terminal=<seatId>&popout=1#t=…` (xterm only).
 - Same seatId PTY: main panel disconnects its WS before pop-out; closing the child
   or **收回/停靠** remounts in settings. WS close never kills the PTY (unless `?kill=1`).
 - IPC: `open_terminal_window` / `close_terminal_window` stay on localhost
   `settings` + `terminal-*` only (`local-control-terminal`). The room page
   (main window, possibly a VPS origin) may call only `open_managed_terminal(seatId)`
   (`main-managed-terminal`). The shell reads the daemon `control:` URL and builds
-  `/?t=…&terminal=<seatId>&popout=1` in Rust, so the room page never receives the
+  `/?terminal=<seatId>&popout=1#t=…` in Rust, so the room page never receives the
   token and cannot pass an arbitrary URL. The room page calls it only from the
   docked panel's **弹出** button (not automatically after「在本机托管」). Plain browser
   against the control port still hides/disables pop-out. `app.withGlobalTauri`.

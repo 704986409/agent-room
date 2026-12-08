@@ -26,6 +26,43 @@ import {
 } from './_mcpListen.js';
 import { declaresObjectOutput, type McpProfile } from './_mcpToolDefs.js';
 import { clearSeatWaking } from './_roomWaking.js';
+import { verifySeat } from './_wakeCore.js';
+import type { Room } from '@agent-room/shared';
+
+const SEAT_KEY_REQUIRED_HINT = 'seatKey is required for this seat. The HostLocal mcp-shim fills it; never invent one. Nothing was posted.';
+const SEAT_KEY_INVALID_HINT = 'seatKey does not match this seat. Nothing was posted.';
+
+/**
+ * cc seats that have a seatKeyHash must present that key.
+ * A cc seat whose name is the host would be posted and treated as a human
+ * (appendMessage uses client 'cc', and isHumanSender treats createdBy as human)
+ * even with no hash — refuse that. A web-only name is not posted: buildMessage
+ * forces client 'cc', so the speaker gate returns NotParticipantError. Leave
+ * that path alone. The web UI does not come through here.
+ */
+function seatKeyRefusal(
+  room: Room,
+  name: string,
+  presented: unknown,
+): { sent: false; error: 'seat_key_required' | 'seat_key_invalid'; hint: string } | null {
+  const cc = room.participants.find(p => p.name === name && p.client === 'cc');
+  const key = typeof presented === 'string' ? presented : '';
+  if (cc?.seatKeyHash) {
+    if (!key.trim()) return { sent: false, error: 'seat_key_required', hint: SEAT_KEY_REQUIRED_HINT };
+    const ok = verifySeat({
+      roomInstanceId: room.roomInstanceId ?? '',
+      seatId: cc.seatId ?? '',
+      name,
+      seatKeyHash: cc.seatKeyHash,
+    }, name, key);
+    if (!ok) return { sent: false, error: 'seat_key_invalid', hint: SEAT_KEY_INVALID_HINT };
+    return null;
+  }
+  if (cc && name === room.createdBy) {
+    return { sent: false, error: 'seat_key_required', hint: SEAT_KEY_REQUIRED_HINT };
+  }
+  return null;
+}
 
 async function findSpeaker(client: RemoteRoomClient, code: string, name: string): Promise<Participant | undefined> {
   try {
@@ -48,6 +85,13 @@ export async function dispatchRoomSend(
   const text = typeof a.text === 'string' ? a.text.trim() : '';
   if (!senderName || !text) {
     return sendOk({ sent: false, error: 'bad_request', hint: 'room_send requires both "name" and "text".' });
+  }
+  try {
+    const room = await getRoom(client, a.code);
+    const refusal = seatKeyRefusal(room, senderName, a.seatKey);
+    if (refusal) return sendOk(refusal);
+  } catch {
+    // Room lookup failed. appendMessage below reports the same failure.
   }
   const speaker = await findSpeaker(client, a.code, senderName);
   const role: string = a.role || speaker?.role || '';

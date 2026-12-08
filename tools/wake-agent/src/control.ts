@@ -11,7 +11,7 @@ import { seatLogPath, type WakeDaemon } from './daemon.js';
 import type { DaemonLog } from './log.js';
 import { adapterIdForMcp, cliRequiredHint, installAdapterCli } from './cliinstall.js';
 import { installMcp, mcpStatus, pairedServerUrl } from './mcpconfig.js';
-import { mcpHttpUrl, rewriteMcpPostBodyForSeatKey, seatKeyFromAuthHeader } from './mcpSeatShim.js';
+import { mcpHttpUrl, mergeShimBatch, rewriteMcpPostBodyForSeatKey, seatKeyFromAuthHeader } from './mcpSeatShim.js';
 import { deviceCredentialKey, pairComplete, pairWithLogin, restoreDeviceFromCredential, serverOrigin, unpair, whoami, type PairingDeps } from './pairing.js';
 import type { SecretRegistry } from './redact.js';
 import { writeState, type DaemonState } from './state.js';
@@ -155,6 +155,12 @@ export interface ControlServerOptions {
   token?: string;
   /** Test hook. Production reads the OS clipboard. */
   readClipboard?: () => Promise<string>;
+  /**
+   * Bearer seat key → the room code and seat name it may speak as.
+   * Production uses the daemon keyring plus the seat table.
+   * Tests inject this so they do not need a live child process.
+   */
+  resolveSeatKey?: (seatKey: string) => { code: string; name: string } | null;
   getToken: () => Promise<string | undefined>;
   setToken: (token: string) => void;
   pairComplete?: typeof pairComplete;
@@ -213,27 +219,66 @@ function corsHeaders(allowOrigin: string | undefined): Record<string, string> {
 }
 
 
+/** Map a verified daemon seat key to the room code and display name it may use. */
+export function seatIdentityForKey(
+  daemon: WakeDaemon,
+  seatKey: string,
+): { code: string; name: string } | null {
+  const id = daemon.keyring.verify(seatKey);
+  if (!id) return null;
+  const seat = daemon.seats.find(item =>
+    item.seatId === id.seatId
+    && item.adapterId === id.agentId
+    && (item.roomInstanceId?.trim() || item.code) === id.roomId);
+  if (!seat?.code.trim() || !seat.name.trim()) return null;
+  return { code: seat.code, name: seat.name };
+}
+
+function credentialsInQuery(url: URL): boolean {
+  return url.searchParams.has('sk') || url.searchParams.has('t');
+}
+
 async function proxyMcpShimRequest(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
   upstreamServer: string,
+  resolveSeat: (seatKey: string) => { code: string; name: string } | null,
+  secrets?: { add: (value: string) => void },
 ): Promise<void> {
-  const seatKey = seatKeyFromAuthHeader(req.headers.authorization) || (url.searchParams.get('sk') || '').trim();
-  if (!seatKey) {
+  if (credentialsInQuery(url)) {
+    send(res, 400, { error: 'credentials_in_query_rejected' });
+    return;
+  }
+  const seatKey = seatKeyFromAuthHeader(req.headers.authorization);
+  const seat = seatKey ? resolveSeat(seatKey) : null;
+  if (!seatKey || !seat) {
     send(res, 401, { error: 'mcp_shim_unauthorized' });
     return;
   }
+  secrets?.add(seatKey);
   const upstream = mcpHttpUrl(upstreamServer);
   const method = (req.method || 'GET').toUpperCase();
   let bodyText = '';
   let timeoutMs = 60_000;
+  let rewrite: ReturnType<typeof rewriteMcpPostBodyForSeatKey> | undefined;
   if (method !== 'GET' && method !== 'HEAD') {
     bodyText = await readBody(req);
     if (bodyText) {
-      const rewritten = rewriteMcpPostBodyForSeatKey(bodyText, seatKey);
-      bodyText = rewritten.body;
-      timeoutMs = rewritten.timeoutMs;
+      rewrite = rewriteMcpPostBodyForSeatKey(bodyText, seatKey, {
+        AGENT_ROOM_CODE: seat.code,
+        AGENT_ROOM_NAME: seat.name,
+      });
+      if (!rewrite.forward) {
+        if (!rewrite.rejections.length) {
+          send(res, 204, '');
+          return;
+        }
+        send(res, 200, rewrite.batch ? rewrite.rejections : rewrite.rejections[0]);
+        return;
+      }
+      bodyText = rewrite.body;
+      timeoutMs = rewrite.timeoutMs;
     }
   }
 
@@ -259,6 +304,18 @@ async function proxyMcpShimRequest(
   } catch (error) {
     const message = error instanceof Error ? error.message : 'mcp_shim_upstream_failed';
     send(res, 502, { error: message });
+    return;
+  }
+
+  if (rewrite && rewrite.rejections.length && rewrite.batch) {
+    const text = await upstreamRes.text();
+    let parsed: unknown;
+    try { parsed = JSON.parse(text) as unknown; }
+    catch {
+      send(res, 502, { error: 'mcp_shim_upstream_unparsed' });
+      return;
+    }
+    send(res, 200, mergeShimBatch(rewrite.orderedIds, rewrite.rejections, parsed));
     return;
   }
 
@@ -339,11 +396,17 @@ export async function startControlServer(options: ControlServerOptions): Promise
       send(res, 400, { error: 'no_server' });
       return;
     }
-    await proxyMcpShimRequest(req, res, url, serverUrl);
+    const resolveSeat = options.resolveSeatKey ?? ((key: string) => seatIdentityForKey(options.daemon, key));
+    await proxyMcpShimRequest(req, res, url, serverUrl, resolveSeat, options.secrets);
   }
 
 
-  const terminalsWss = new WebSocketServer({ noServer: true });
+  const terminalsWss = new WebSocketServer({
+    noServer: true,
+    handleProtocols(protocols) {
+      return protocols.has('agent-room-control') ? 'agent-room-control' : false;
+    },
+  });
   server.on('upgrade', (req, socket, head) => {
     void handleUpgrade(req, socket as Duplex, head).catch(() => {
       try { socket.destroy(); } catch { /* ignore */ }
@@ -369,8 +432,22 @@ export async function startControlServer(options: ControlServerOptions): Promise
     });
   }
 
+  function controlTokenFromProtocols(header: string): string {
+    const prefix = 'agent-room-control.';
+    for (const part of header.split(',')) {
+      const protocol = part.trim();
+      if (protocol.startsWith(prefix)) return protocol.slice(prefix.length);
+    }
+    return '';
+  }
+
   async function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     const url = new URL(req.url ?? '/', origin);
+    if (credentialsInQuery(url)) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{"error":"credentials_in_query_rejected"}');
+      socket.destroy();
+      return;
+    }
     const tokenMatch = /^\/api\/terminals\/([^/]+)\/ws$/.exec(url.pathname);
     const desktopMatch = /^\/api\/desktop\/terminals\/([^/]+)\/ws$/.exec(url.pathname);
     const match = tokenMatch ?? desktopMatch;
@@ -380,7 +457,8 @@ export async function startControlServer(options: ControlServerOptions): Promise
       return;
     }
     if (tokenMatch) {
-      const presented = headerOne(req, 'x-agent-room-control') || url.searchParams.get('t') || '';
+      const fromProtocol = controlTokenFromProtocols(headerOne(req, 'sec-websocket-protocol'));
+      const presented = fromProtocol || headerOne(req, 'x-agent-room-control');
       if (!presented || !tokenMatches(presented, token)) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
@@ -555,8 +633,12 @@ export async function startControlServer(options: ControlServerOptions): Promise
       send(res, 403, { error: 'origin_rejected' }, undefined, cors);
       return;
     }
+    if (credentialsInQuery(url)) {
+      send(res, 400, { error: 'credentials_in_query_rejected' }, undefined, cors);
+      return;
+    }
     const header = req.headers['x-agent-room-control'];
-    const presented = (Array.isArray(header) ? header[0] : header) || url.searchParams.get('t') || '';
+    const presented = Array.isArray(header) ? header[0] : header;
     const tokenOk = !!presented && tokenMatches(presented, token);
     const desktopHeader = req.headers['x-agent-room-desktop'];
     const desktopMark = desktopHeader === '1' || (Array.isArray(desktopHeader) && desktopHeader[0] === '1');
@@ -572,21 +654,23 @@ export async function startControlServer(options: ControlServerOptions): Promise
       return;
     }
     // Local Streamable-HTTP MCP shim for managed Codex (loopback only).
-    // Auth = Bearer AGENT_ROOM_SEAT_KEY; no control token required.
+    // Auth = Bearer seat key verified by the daemon keyring. No control token.
     if (url.pathname === '/mcp-shim') {
       await handleMcpShim(req, res, url);
       return;
     }
-    if (!tokenOk && !desktopOk) {
-      send(res, 401, { error: 'control_unauthorized' }, undefined, cors);
-      return;
-    }
+    // Static pages carry no secret. The browser reads the control token from
+    // the URL fragment (never sent here) and sends it as a header.
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       send(res, 200, settingsHtml, 'text/html; charset=utf-8');
       return;
     }
     if (req.method === 'GET' && url.pathname === '/install') {
       send(res, 200, installHtml, 'text/html; charset=utf-8');
+      return;
+    }
+    if (!tokenOk && !desktopOk) {
+      send(res, 401, { error: 'control_unauthorized' }, undefined, cors);
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/status') {

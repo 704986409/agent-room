@@ -6,7 +6,8 @@
  * Without a real seatKey the server never takes the Quiet→room_sleep path.
  *
  * This process inherits AGENT_ROOM_SEAT_KEY from the managed CLI and fills it
- * into room_listen.managed.seatKey / room_sleep.seatKey when missing.
+ * into room_listen.managed.seatKey, room_sleep.seatKey, and room_send.seatKey
+ * when missing. A non-blank code or name that is not this seat's is rejected.
  */
 import { createInterface } from 'node:readline';
 
@@ -75,7 +76,7 @@ export function injectSeatKeyArgs(
     return next;
   }
 
-  if (toolName === 'room_sleep') {
+  if (toolName === 'room_sleep' || toolName === 'room_send') {
     const existing = next.seatKey;
     if (typeof existing !== 'string' || !existing.trim() || isPlaceholderSeatKey(existing)) {
       next.seatKey = seatKey;
@@ -86,6 +87,18 @@ export function injectSeatKeyArgs(
   }
 
   return next;
+}
+
+/**
+ * True when a tools/call names a different room or seat than the env identity.
+ * Blank code/name is not a mismatch — injectSeatKeyArgs fills those.
+ */
+export function seatIdentityMismatch(args: Record<string, unknown>, env: NodeJS.ProcessEnv): boolean {
+  const code = env.AGENT_ROOM_CODE?.trim();
+  const name = env.AGENT_ROOM_NAME?.trim();
+  if (code && typeof args.code === 'string' && args.code.trim() && args.code.trim() !== code) return true;
+  if (name && typeof args.name === 'string' && args.name.trim() && args.name.trim() !== name) return true;
+  return false;
 }
 
 type JsonRpcIncoming = {
@@ -152,15 +165,45 @@ export function seatKeyFromAuthHeader(header: string | string[] | undefined): st
   return match?.[1]?.trim() || '';
 }
 
+export interface SeatMismatchError {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  error: { code: number; message: 'seat_mismatch' };
+}
+
+export interface McpBodyRewrite {
+  body: string;
+  timeoutMs: number;
+  injected: boolean;
+  /** tools/call entries that must not be forwarded. */
+  rejections: SeatMismatchError[];
+  /** False when every call was rejected (or a rejected notification was the whole body). */
+  forward: boolean;
+  batch: boolean;
+  /** Response order for batch calls that have an id (forwarded and rejected). */
+  orderedIds: Array<string | number | null>;
+}
+
+function mismatchError(id: string | number | null): SeatMismatchError {
+  return { jsonrpc: '2.0', id, error: { code: -32602, message: 'seat_mismatch' } };
+}
+
+function messageId(msg: Record<string, unknown>): string | number | null | undefined {
+  if (!Object.prototype.hasOwnProperty.call(msg, 'id') || msg.id === undefined) return undefined;
+  if (typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null) return msg.id;
+  return undefined;
+}
+
 /**
- * Rewrite a Streamable-HTTP / JSON-RPC MCP POST body so tools/call gets seatKey.
- * Returns { body, timeoutMs }. Non-JSON bodies are passed through unchanged.
+ * Rewrite a Streamable-HTTP / JSON-RPC MCP POST body so tools/call gets this
+ * seat's key, code, and name. A different non-blank code or name becomes a
+ * JSON-RPC seat_mismatch and is left out of `body`. Non-JSON is forwarded as-is.
  */
 export function rewriteMcpPostBodyForSeatKey(
   rawBody: string,
   seatKey: string,
   envExtras: NodeJS.ProcessEnv = {},
-): { body: string; timeoutMs: number; injected: boolean } {
+): McpBodyRewrite {
   const env: NodeJS.ProcessEnv = {
     ...envExtras,
     AGENT_ROOM_MANAGED: '1',
@@ -169,11 +212,21 @@ export function rewriteMcpPostBodyForSeatKey(
   let timeoutMs = 60_000;
   let injected = false;
   const trimmed = rawBody.trim();
-  if (!trimmed) return { body: rawBody, timeoutMs, injected };
+  const empty: McpBodyRewrite = {
+    body: rawBody, timeoutMs, injected, rejections: [], forward: true, batch: false, orderedIds: [],
+  };
+  if (!trimmed) return empty;
 
-  const rewriteOne = (msg: Record<string, unknown>): Record<string, unknown> => {
+  const rejections: SeatMismatchError[] = [];
+  const orderedIds: Array<string | number | null> = [];
+  const kept: unknown[] = [];
+
+  const rewriteOne = (msg: Record<string, unknown>): void => {
+    const id = messageId(msg);
     if (msg.method !== 'tools/call' || !msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)) {
-      return msg;
+      if (id !== undefined) orderedIds.push(id);
+      kept.push(msg);
+      return;
     }
     const call = msg.params as { name?: unknown; arguments?: unknown };
     const toolName = typeof call.name === 'string' ? call.name : '';
@@ -181,31 +234,69 @@ export function rewriteMcpPostBodyForSeatKey(
       ? call.arguments as Record<string, unknown>
       : {};
     const nextArgs = injectSeatKeyArgs(toolName, args, env);
+    if (seatIdentityMismatch(nextArgs, env)) {
+      if (id !== undefined) {
+        orderedIds.push(id);
+        rejections.push(mismatchError(id));
+      }
+      return;
+    }
     if (toolName === 'room_listen') timeoutMs = LISTEN_TIMEOUT_MS;
-    if (nextArgs !== args) injected = true;
-    // Always mark injected when seatKey was blank — compare JSON for safety.
     if (JSON.stringify(nextArgs) !== JSON.stringify(args)) injected = true;
-    return { ...msg, params: { ...call, arguments: nextArgs } };
+    if (id !== undefined) orderedIds.push(id);
+    kept.push({ ...msg, params: { ...call, arguments: nextArgs } });
   };
 
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     if (Array.isArray(parsed)) {
-      const next = parsed.map((item) => (
-        item && typeof item === 'object' && !Array.isArray(item)
-          ? rewriteOne(item as Record<string, unknown>)
-          : item
-      ));
-      return { body: JSON.stringify(next), timeoutMs, injected };
+      for (const item of parsed) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) rewriteOne(item as Record<string, unknown>);
+        else kept.push(item);
+      }
+      return {
+        body: JSON.stringify(kept),
+        timeoutMs,
+        injected,
+        rejections,
+        forward: kept.length > 0,
+        batch: true,
+        orderedIds,
+      };
     }
     if (parsed && typeof parsed === 'object') {
-      const next = rewriteOne(parsed as Record<string, unknown>);
-      return { body: JSON.stringify(next), timeoutMs, injected };
+      rewriteOne(parsed as Record<string, unknown>);
+      return {
+        body: kept.length ? JSON.stringify(kept[0]) : rawBody,
+        timeoutMs,
+        injected,
+        rejections,
+        forward: kept.length > 0,
+        batch: false,
+        orderedIds,
+      };
     }
   } catch {
     /* non-JSON — forward unchanged */
   }
-  return { body: rawBody, timeoutMs, injected };
+  return empty;
+}
+
+/** Stitch upstream JSON-RPC results back into the original batch order. */
+export function mergeShimBatch(
+  orderedIds: ReadonlyArray<string | number | null>,
+  rejections: readonly SeatMismatchError[],
+  upstream: unknown,
+): unknown[] {
+  const byId = new Map<string, unknown>();
+  const list = Array.isArray(upstream) ? upstream : [upstream];
+  for (const item of list) {
+    if (item && typeof item === 'object' && 'id' in item) {
+      byId.set(JSON.stringify((item as { id: unknown }).id), item);
+    }
+  }
+  for (const rejection of rejections) byId.set(JSON.stringify(rejection.id), rejection);
+  return orderedIds.map(id => byId.get(JSON.stringify(id)) ?? mismatchError(id));
 }
 
 /**
@@ -243,6 +334,10 @@ export async function runMcpSeatShim(env: NodeJS.ProcessEnv = process.env): Prom
         ? call.arguments as Record<string, unknown>
         : {};
       const injected = injectSeatKeyArgs(toolName, args, env);
+      if (seatIdentityMismatch(injected, env)) {
+        writeMessage({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'seat_mismatch' } });
+        continue;
+      }
       params = { ...call, arguments: injected };
       if (toolName === 'room_listen') timeoutMs = LISTEN_TIMEOUT_MS;
     }

@@ -34,10 +34,10 @@ The control server binds 127.0.0.1 and is not reachable from other machines.
               [--server URL] [--state path]
   serve [--state path] [--server URL] [--control-port N] [--no-control]
         Token: $AGENT_ROOM_DEVICE_TOKEN, otherwise the credential store.
-        Prints: control: http://127.0.0.1:<port>/?t=<token>
+        Prints: control: http://127.0.0.1:<port>/#t=<token>
   mcp-shim
         Stdio MCP proxy. Inherits AGENT_ROOM_SEAT_KEY from the parent process
-        (not \${VAR} expansion in mcp config) and fills room_listen / room_sleep.
+        (not \${VAR} expansion in mcp config) and fills room_listen / room_sleep / room_send.
         With no seat key, forwards to AGENT_ROOM_SERVER or AGENT_ROOM_BASE_URL,
         otherwise https://ai-room.pupgo.top/mcp.
 
@@ -309,7 +309,7 @@ async function runDaemonLocked(statePath: string, mode: {
       },
     });
     control = started;
-    writeSync(1, `control: http://127.0.0.1:${started.port}/?t=${started.token}\n`);
+    writeSync(1, `control: http://127.0.0.1:${started.port}/#t=${encodeURIComponent(started.token)}\n`);
   }
   const shutdown = () => {
     clearLiveModels();

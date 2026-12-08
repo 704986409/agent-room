@@ -5,6 +5,8 @@ import {
   managedMissingSeatKey,
   mcpHttpUrl,
   mcpShimUpstream,
+  mergeShimBatch,
+  seatIdentityMismatch,
   seatKeyFromAuthHeader,
   rewriteMcpPostBodyForSeatKey,
 } from './src/mcpSeatShim.ts';
@@ -58,6 +60,29 @@ describe('mcpSeatShim injectSeatKeyArgs', () => {
     expect(injectSeatKeyArgs('room_listen', { managed: {} }, {
       AGENT_ROOM_SEAT_KEY: 'sk_live_test_abc',
     })).toEqual({ managed: {} });
+  });
+
+  it('fills room_send.seatKey and blank code/name the same way', () => {
+    const rich = {
+      ...env,
+      AGENT_ROOM_CODE: 'ROOM-A',
+      AGENT_ROOM_NAME: 'alpha',
+    };
+    expect(injectSeatKeyArgs('room_send', { text: 'hi' }, rich)).toEqual({
+      text: 'hi',
+      code: 'ROOM-A',
+      name: 'alpha',
+      seatKey: 'sk_live_test_abc',
+    });
+    expect(injectSeatKeyArgs('room_send', { seatKey: 'already', text: 'hi' }, rich).seatKey).toBe('already');
+  });
+
+  it('treats a different non-blank code or name as a mismatch and a blank as a fill', () => {
+    const rich = { AGENT_ROOM_CODE: 'ROOM-A', AGENT_ROOM_NAME: 'alpha' };
+    expect(seatIdentityMismatch({ code: 'ROOM-A', name: 'alpha', text: 'hi' }, rich)).toBe(false);
+    expect(seatIdentityMismatch({ text: 'hi' }, rich)).toBe(false);
+    expect(seatIdentityMismatch({ name: 'beta', text: 'hi' }, rich)).toBe(true);
+    expect(seatIdentityMismatch({ code: 'OTHER', name: 'alpha' }, rich)).toBe(true);
   });
 
   it('fills room_sleep.seatKey when blank', () => {
@@ -162,6 +187,49 @@ describe('HTTP mcp-shim body rewrite', () => {
     expect(out.injected).toBe(true);
     expect(out.timeoutMs).toBe(300_000);
     expect(JSON.parse(out.body).params.arguments.managed.seatKey).toBe('sk_live');
+  });
+
+  it('fills room_send and rejects a mismatched name without forwarding it', () => {
+    const env = { AGENT_ROOM_CODE: 'ROOM-A', AGENT_ROOM_NAME: 'alpha' };
+    const filled = rewriteMcpPostBodyForSeatKey(JSON.stringify({
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'room_send', arguments: { text: 'hi' } },
+    }), 'sk_live', env);
+    expect(filled.forward).toBe(true);
+    expect(filled.rejections).toEqual([]);
+    expect(JSON.parse(filled.body).params.arguments).toMatchObject({
+      code: 'ROOM-A', name: 'alpha', text: 'hi', seatKey: 'sk_live',
+    });
+
+    const rejected = rewriteMcpPostBodyForSeatKey(JSON.stringify({
+      jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: { name: 'room_send', arguments: { name: 'beta', text: 'hi' } },
+    }), 'sk_live', env);
+    expect(rejected.forward).toBe(false);
+    expect(rejected.rejections).toEqual([{
+      jsonrpc: '2.0', id: 4, error: { code: -32602, message: 'seat_mismatch' },
+    }]);
+  });
+
+  it('keeps the good call in a batch and stitches the rejection back by id', () => {
+    const env = { AGENT_ROOM_CODE: 'ROOM-A', AGENT_ROOM_NAME: 'alpha' };
+    const raw = JSON.stringify([
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'room_send', arguments: { text: 'ok' } } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'room_listen', arguments: { name: 'beta' } } },
+    ]);
+    const rewritten = rewriteMcpPostBodyForSeatKey(raw, 'sk_live', env);
+    expect(rewritten.batch).toBe(true);
+    expect(rewritten.forward).toBe(true);
+    expect(rewritten.orderedIds).toEqual([1, 2]);
+    const kept = JSON.parse(rewritten.body) as Array<{ id: number }>;
+    expect(kept.map(item => item.id)).toEqual([1]);
+    const merged = mergeShimBatch(rewritten.orderedIds, rewritten.rejections, [
+      { jsonrpc: '2.0', id: 1, result: { sent: true } },
+    ]);
+    expect(merged).toEqual([
+      { jsonrpc: '2.0', id: 1, result: { sent: true } },
+      { jsonrpc: '2.0', id: 2, error: { code: -32602, message: 'seat_mismatch' } },
+    ]);
   });
 });
 

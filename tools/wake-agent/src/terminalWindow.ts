@@ -14,13 +14,13 @@ export function terminalWindowLabel(seatId: string): string {
   return `terminal-${safe || 'seat'}`;
 }
 
-/** Relative control URL that mounts only the terminal for one seat. */
+/** Relative control URL that mounts only the terminal for one seat.
+ *  The token is a fragment so the browser does not send it to the server. */
 export function buildPopoutControlPath(seatId: string, token: string): string {
   const q = new URLSearchParams();
-  q.set('t', token);
   q.set('terminal', seatId);
   q.set('popout', '1');
-  return `/?${q.toString()}`;
+  return `/?${q.toString()}#t=${encodeURIComponent(token)}`;
 }
 
 /** Absolute pop-out URL from the current control origin. */

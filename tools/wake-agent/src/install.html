@@ -21,7 +21,9 @@
     const params = new URLSearchParams(location.search);
     const adapter = params.get('adapter') || '';
     const runId = params.get('run') || '';
-    const token = params.get('t') || '';
+    const hash = location.hash.charAt(0) === '#' ? location.hash.slice(1) : location.hash;
+    const token = new URLSearchParams(hash).get('t') || '';
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
     document.getElementById('title').textContent = '安装 ' + adapter;
     async function refresh() {
       try {

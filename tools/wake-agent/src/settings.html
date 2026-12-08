@@ -185,7 +185,13 @@
   <script src="/vendor/xterm.js" defer></script>
   <script src="/vendor/xterm-addon-fit.js" defer></script>
   <script defer>
-    const token = new URLSearchParams(location.search).get('t') || '';
+    function takeFragmentToken() {
+      const raw = location.hash.charAt(0) === '#' ? location.hash.slice(1) : location.hash;
+      const value = new URLSearchParams(raw).get('t') || '';
+      if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+      return value;
+    }
+    const token = takeFragmentToken();
     const errorBox = document.getElementById('error');
     const adapterSelect = document.getElementById('adapter');
     const modelSelect = document.getElementById('model');
@@ -410,7 +416,7 @@
       startLogPoll();
       try {
         const runId = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10);
-        const installUrl = location.origin + '/install?t=' + encodeURIComponent(token) + '&adapter=' + encodeURIComponent(id) + '&run=' + encodeURIComponent(runId);
+        const installUrl = location.origin + '/install?adapter=' + encodeURIComponent(id) + '&run=' + encodeURIComponent(runId) + '#t=' + encodeURIComponent(token);
         if (hasTauri()) {
           await tauriInvoke('open_terminal_window', { seatId: 'install-' + id, url: installUrl, width: 800, height: 500 });
         } else {
@@ -514,10 +520,9 @@
 
     function buildPopoutUrl(seatId) {
       const q = new URLSearchParams();
-      q.set('t', token);
       q.set('terminal', seatId);
       q.set('popout', '1');
-      return location.origin + '/?' + q.toString();
+      return location.origin + '/?' + q.toString() + '#t=' + encodeURIComponent(token);
     }
 
     function termNote(text, isErr) {
@@ -722,8 +727,8 @@
       if (!ensureTerm() || !term) return;
       term.clear();
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = proto + '//' + location.host + '/api/terminals/' + encodeURIComponent(seatId) + '/ws?t=' + encodeURIComponent(token);
-      termSocket = new WebSocket(url);
+      const url = proto + '//' + location.host + '/api/terminals/' + encodeURIComponent(seatId) + '/ws';
+      termSocket = new WebSocket(url, ['agent-room-control', 'agent-room-control.' + token]);
       termSocket.binaryType = 'arraybuffer';
       document.getElementById('term-connect').disabled = true;
       termSocket.onopen = function () {

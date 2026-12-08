@@ -71,7 +71,7 @@ describe('lean room_listen results', () => {
     expect(JSON.stringify(res.nextAction)).not.toContain('NEXT:');
   });
 
-  it('sends a quiet managed seat to room_sleep with the real seatKey and cursor', async () => {
+  it('sends a quiet managed seat to room_sleep with an empty seatKey for the shim to fill', async () => {
     const res = await listen({ managed: { seatKey: SEAT } });
     expect(res.messages).toEqual([]);
     expect(res.yourTasks).toBeUndefined();
@@ -81,7 +81,7 @@ describe('lean room_listen results', () => {
       required: true,
       tool: 'room_sleep',
       kind: 'sleep',
-      arguments: { code: room.code, name: 'Codex', cursor: 4, seatKey: SEAT },
+      arguments: { code: room.code, name: 'Codex', cursor: 4, seatKey: '' },
     });
     expect(res.hint).toBeUndefined();
     expect(res.meaning).toBeUndefined();
@@ -89,6 +89,7 @@ describe('lean room_listen results', () => {
     expect(res.listenStatus).toBe('sleep');
     expect(res.stay).toBe(false);
     expect(JSON.stringify(res)).not.toContain('Keep listening even when the room is quiet');
+    expect(JSON.stringify(res)).not.toContain(SEAT);
   });
 
   it('keeps board work ahead of sleep on a quiet managed hold', async () => {

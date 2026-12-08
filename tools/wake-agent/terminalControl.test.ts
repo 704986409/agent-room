@@ -61,7 +61,7 @@ describe('control terminal routes', () => {
       const unauthorized = await fetch(`http://127.0.0.1:${control.port}/api/terminals`);
       expect(unauthorized.status).toBe(401);
 
-      const empty = await fetch(`http://127.0.0.1:${control.port}/api/terminals?t=${control.token}`);
+      const empty = await fetch(`http://127.0.0.1:${control.port}/api/terminals`, { headers: { 'x-agent-room-control': control.token } });
       expect(empty.status).toBe(200);
       const emptyBody = await empty.json() as { terminals: unknown[] };
       expect(emptyBody.terminals).toEqual([]);
@@ -83,18 +83,18 @@ describe('control terminal routes', () => {
       expect(session.scrollback()).toContain('prior-scroll');
       expect(getPtySession(seatId)?.scrollback()).toContain('prior-scroll');
 
-      const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals?t=${control.token}`);
+      const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals`, { headers: { 'x-agent-room-control': control.token } });
       const listedBody = await listed.json() as { terminals: { seatId: string; pid: number }[] };
       expect(listedBody.terminals.some(t => t.seatId === seatId)).toBe(true);
 
-      const one = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}?t=${control.token}`);
+      const one = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}`, { headers: { 'x-agent-room-control': control.token } });
       expect(one.status).toBe(200);
 
-      const missing = await fetch(`http://127.0.0.1:${control.port}/api/terminals/nope?t=${control.token}`);
+      const missing = await fetch(`http://127.0.0.1:${control.port}/api/terminals/nope`, { headers: { 'x-agent-room-control': control.token } });
       expect(missing.status).toBe(404);
 
       // WS stdin/stdout smoke. Listen before open so the attach replay is not missed.
-      const ws = new WebSocket(`ws://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}/ws?t=${control.token}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}/ws`, ['agent-room-control', `agent-room-control.${control.token}`]);
       const got: string[] = [];
       ws.on('message', data => { got.push(String(data)); });
       await new Promise<void>((resolve, reject) => {
@@ -373,9 +373,9 @@ describe('debug pty-spawn hatch', () => {
     const prev = process.env.AGENT_ROOM_DEBUG_PTY;
     try {
       delete process.env.AGENT_ROOM_DEBUG_PTY;
-      const gated = await fetch(`http://127.0.0.1:${control.port}/api/debug/pty-spawn?t=${control.token}`, {
+      const gated = await fetch(`http://127.0.0.1:${control.port}/api/debug/pty-spawn`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-agent-room-control': control.token },
         body: JSON.stringify({ seatId: 'qa-popout' }),
       });
       expect(gated.status).toBe(404);
@@ -383,9 +383,9 @@ describe('debug pty-spawn hatch', () => {
       if (!ptyAvailable()) return;
 
       process.env.AGENT_ROOM_DEBUG_PTY = '1';
-      const spawned = await fetch(`http://127.0.0.1:${control.port}/api/debug/pty-spawn?t=${control.token}`, {
+      const spawned = await fetch(`http://127.0.0.1:${control.port}/api/debug/pty-spawn`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-agent-room-control': control.token },
         body: JSON.stringify({ seatId: 'qa-popout' }),
       });
       expect(spawned.status).toBe(200);
@@ -394,7 +394,7 @@ describe('debug pty-spawn hatch', () => {
       expect(body.seatId).toBe('qa-popout');
       expect(body.pid).toBeGreaterThan(0);
 
-      const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals?t=${control.token}`);
+      const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals`, { headers: { 'x-agent-room-control': control.token } });
       const listedBody = await listed.json() as { terminals: { seatId: string }[] };
       expect(listedBody.terminals.some(t => t.seatId === 'qa-popout')).toBe(true);
     } finally {
@@ -448,7 +448,7 @@ describe('pop-out assets and stop', () => {
     });
     const roomOrigin = 'https://room.example';
     try {
-      const page = await fetch(`http://127.0.0.1:${control.port}/?t=${control.token}&terminal=${seatId}&popout=1`);
+      const page = await fetch(`http://127.0.0.1:${control.port}/?terminal=${seatId}&popout=1`);
       expect(page.status).toBe(200);
       const html = await page.text();
       expect(html).not.toContain('jsdelivr');
@@ -500,14 +500,16 @@ describe('pop-out assets and stop', () => {
         }
         expect(getPtySession(seatId)).toBeUndefined();
         expect(daemon.seats.find(s => s.seatId === seatId)).toBeUndefined();
-        const gone = await fetch(`http://127.0.0.1:${control.port}/api/terminals/missing-seat/stop?t=${control.token}`, {
+        const gone = await fetch(`http://127.0.0.1:${control.port}/api/terminals/missing-seat/stop`, {
           method: 'POST',
+          headers: { 'x-agent-room-control': control.token },
         });
         expect(gone.status).toBe(404);
         expect(session.pid).toBeGreaterThan(0);
       } else {
-        const stopped = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${seatId}/stop?t=${control.token}`, {
+        const stopped = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${seatId}/stop`, {
           method: 'POST',
+          headers: { 'x-agent-room-control': control.token },
         });
         expect(stopped.status).toBe(200);
         expect(daemon.seats.find(s => s.seatId === seatId)).toBeUndefined();
@@ -567,7 +569,7 @@ describe('terminal WS stdin OSC hygiene', () => {
       }
       expect(session.scrollback()).toContain('visible-line');
 
-      const ws = new WebSocket(`ws://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}/ws?t=${control.token}`);
+      const ws = new WebSocket(`ws://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}/ws`, ['agent-room-control', `agent-room-control.${control.token}`]);
       const got: string[] = [];
       ws.on('message', data => { got.push(String(data)); });
       await new Promise<void>((resolve, reject) => {
@@ -661,7 +663,7 @@ describe('seat CLI state on the local API', () => {
       let sawIdle = false;
       let sawRow = false;
       while (Date.now() < deadline) {
-        const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals?t=${control.token}`);
+        const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals`, { headers: { 'x-agent-room-control': control.token } });
         const body = await listed.json() as { terminals: Array<{ seatId: string; cliState?: { state: string; adapterId: string } }> };
         const row = body.terminals.find(item => item.seatId === seatId);
         if (row?.cliState) {
@@ -669,7 +671,7 @@ describe('seat CLI state on the local API', () => {
           expect(row.cliState.adapterId).toBe('codex');
           if (row.cliState.state === 'idle' || row.cliState.state === 'turn_done') sawIdle = true;
         }
-        const one = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}?t=${control.token}`);
+        const one = await fetch(`http://127.0.0.1:${control.port}/api/terminals/${encodeURIComponent(seatId)}`, { headers: { 'x-agent-room-control': control.token } });
         if (one.status === 200) {
           const detail = await one.json() as { cliState?: { adapterId: string } };
           expect(detail.cliState?.adapterId).toBe('codex');
@@ -679,14 +681,14 @@ describe('seat CLI state on the local API', () => {
       }
       expect(sawRow).toBe(true);
       expect(sawIdle).toBe(true);
-      const desktop = await fetch(`http://127.0.0.1:${control.port}/api/desktop/terminals?t=${control.token}`);
+      const desktop = await fetch(`http://127.0.0.1:${control.port}/api/desktop/terminals`, { headers: { 'x-agent-room-control': control.token } });
       expect(desktop.status).toBe(200);
       const desktopBody = await desktop.json() as { terminals: Array<{ seatId: string; cliState?: { adapterId: string } }> };
       const desk = desktopBody.terminals.find(item => item.seatId === seatId);
       if (desk) expect(desk.cliState?.adapterId).toBe('codex');
 
       await session.exited;
-      const status = await fetch(`http://127.0.0.1:${control.port}/api/status?t=${control.token}`);
+      const status = await fetch(`http://127.0.0.1:${control.port}/api/status`, { headers: { 'x-agent-room-control': control.token } });
       const statusBody = await status.json() as { seatStates: Array<{ seatId: string; state: string; exitCode?: number }> };
       const seat = statusBody.seatStates.find(row => row.seatId === seatId);
       expect(seat).toMatchObject({ state: 'exited', exitCode: 0 });

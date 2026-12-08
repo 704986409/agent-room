@@ -370,7 +370,7 @@ describe('hosted MCP endpoint', () => {
     expect(joined.participants.map((p: { name: string }) => p.name)).toContain('Host');
 
     const sent = parsed(await mcp.callTool({
-      name: 'room_send', arguments: { code, name: 'Guest', text: 'hello over http' },
+      name: 'room_send', arguments: { code, name: 'Guest', text: 'hello over http', seatKey: joined.seatKey },
     }));
     expect(sent.sent).toBe(true);
 
@@ -400,7 +400,7 @@ describe('hosted MCP endpoint', () => {
       name: 'room_create', arguments: { topic: 'policy probe', name: 'Host' },
     }));
     const code = created.code as string;
-    parsed(await mcp.callTool({ name: 'room_send', arguments: { code, name: 'Host', text: 'first' } }));
+    parsed(await mcp.callTool({ name: 'room_send', arguments: { code, name: 'Host', text: 'first', seatKey: created.seatKey } }));
 
     const listed = parsed(await mcp.callTool({
       name: 'room_listen', arguments: { code, since: 0, name: 'Host', timeoutMs: 0 },
@@ -931,7 +931,7 @@ describe('hosted MCP endpoint', () => {
     }));
     expect(joined.assignedName).toBe('SSE Guest');
     const sent = parsed(await second.callTool({
-      name: 'room_send', arguments: { code, name: 'SSE Guest', text: 'hello from legacy SSE' },
+      name: 'room_send', arguments: { code, name: 'SSE Guest', text: 'hello from legacy SSE', seatKey: joined.seatKey },
     }));
     expect(sent.sent).toBe(true);
     const listened = parsed(await first.callTool({
