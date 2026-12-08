@@ -108,6 +108,7 @@ export class WakeService {
       switch (str(record.action)) {
         case 'register': return { status: 200, body: await this.register(device.deviceId, record) };
         case 'unregister': return { status: 200, body: await this.unregister(device.deviceId, record) };
+        case 'rekey': return { status: 200, body: await this.rekey(device.deviceId, record) };
         case 'poll': {
           const waitRaw = record.waitMs;
           const waitMs = typeof waitRaw === 'number' && Number.isFinite(waitRaw)
@@ -187,6 +188,26 @@ export class WakeService {
     await deleteBinding(this.client, binding);
     console.info(`[leave] wake unregistered roomCode=${binding.code} seatId=${binding.seatId}`);
     return { unregistered: true, seatId: binding.seatId };
+  }
+
+  /**
+   * Device-authenticated seat-key rotation. Stores only sha256(derivedKey).
+   * The caller's own device may rekey an active or rebind_required binding.
+   * Participant hash is CAS-replaced, then the binding hash is updated and
+   * status returns to active. verifySeat / room_sleep then accept only the new key.
+   */
+  async rekey(deviceId: string, body: Record<string, unknown>): Promise<unknown> {
+    const seatId = str(body.seatId);
+    const seatKeyHash = typeof body.seatKeyHash === 'string' ? body.seatKeyHash : '';
+    if (!seatId || !/^[a-f0-9]{64}$/.test(seatKeyHash)) fail('bad_request');
+    const binding = await readBinding(this.client, seatId);
+    if (!binding || binding.deviceId !== deviceId) fail('not_bound');
+    if (binding.status !== 'active' && binding.status !== 'rebind_required') fail('not_bound');
+    const replaced = await this.replaceSeatKeyHash(binding.code, seatId, seatKeyHash);
+    if (!replaced) fail('not_bound');
+    await writeBinding(this.client, { ...binding, seatKeyHash, status: 'active' }, binding.expiresAt);
+    console.info(`[host] wake rekeyed roomCode=${binding.code} seatId=${seatId}`);
+    return { rekeyed: true, seatId };
   }
 
   /** Binding snapshot is one EVAL. Room JSON is read only when a seat actually has unscanned messages.
@@ -441,6 +462,21 @@ export class WakeService {
 
   async revoke(deviceId: string, now = this.now()): Promise<void> {
     await revokeDevice(this.client, deviceId, now);
+  }
+
+  /** CAS the cc participant hash the same way ensureSeatId backfills seatId. */
+  private async replaceSeatKeyHash(code: string, seatId: string, seatKeyHash: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const raw = await this.client.command<string | null>(['GET', `room:${code}`]);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Room;
+      const participant = parsed.participants.find(p => p.client === 'cc' && p.seatId === seatId);
+      if (!participant) return false;
+      participant.seatKeyHash = seatKeyHash;
+      const ok = await this.client.command(['EVAL', ROOM_REPLACE_SCRIPT, 1, `room:${code}`, raw, JSON.stringify(parsed)]);
+      if (Number(ok) === 1) return true;
+    }
+    fail('wake_cas_contention');
   }
 
   private async readRoom(code: string): Promise<Room | null> {

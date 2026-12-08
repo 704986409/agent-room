@@ -1188,3 +1188,61 @@ describe('agy login refresh', () => {
     }
   });
 });
+
+describe('seat key rotation route', () => {
+  it('POST /api/seat-keys/rotate requires the control token and does not return key material', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wake-rotate-'));
+    const rekeys: { seatId: string; seatKeyHash: string }[] = [];
+    const secrets = new SecretRegistry();
+    const daemon = new WakeDaemon({
+      api: {
+        async register() { return { roomInstanceId: 'ri', seatId: 'st', scanFrom: 0 }; },
+        async poll() { return { seats: [] }; },
+        async claim() { return { wakeRunId: 'wr', claims: [] }; },
+        async renew() { return {}; },
+        async progress() { return {}; },
+        async rekey(body) { rekeys.push(body); return { rekeyed: true, seatId: body.seatId }; },
+      },
+      adapters: new Map(),
+      state: { seats: [{ seatId: 'st_a', code: 'ABC', name: 'codex-a', adapterId: 'codex', cwd: '/work', status: 'idle' }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      secrets,
+    });
+    const before = daemon.seatKeyFor(daemon.seats[0]!);
+    const control = await startControlServer({
+      daemon,
+      credentials: new MemoryCredentialStore(),
+      statePath: join(directory, 'daemon.json'),
+      stateDir: directory,
+      server: 'http://127.0.0.1:9',
+      adapters: new Map(),
+      secrets,
+      log: new DaemonLog(secrets),
+      home: directory,
+      run: async () => { throw new Error('unexpected command'); },
+      getToken: async () => '',
+      setToken: () => {},
+    });
+    try {
+      const denied = await fetch(`http://127.0.0.1:${control.port}/api/seat-keys/rotate`, { method: 'POST' });
+      expect(denied.status).toBe(401);
+      const ok = await fetch(`http://127.0.0.1:${control.port}/api/seat-keys/rotate`, {
+        method: 'POST',
+        headers: { 'x-agent-room-control': control.token },
+      });
+      expect(ok.status).toBe(200);
+      const body = await ok.json() as { version: number; rekeyed: string[]; stopped: string[] };
+      const after = daemon.seatKeyFor(daemon.seats[0]!);
+      expect(body).toEqual({ version: 2, rekeyed: ['st_a'], stopped: [] });
+      expect(after).not.toBe(before);
+      expect(rekeys).toEqual([{ seatId: 'st_a', seatKeyHash: daemon.keyring.fingerprint(after) }]);
+      const dumped = JSON.stringify(body);
+      expect(dumped).not.toContain(before);
+      expect(dumped).not.toContain(after);
+      expect(dumped).not.toContain(daemon.keyring.fingerprint(after));
+    } finally {
+      await control.close();
+    }
+  });
+});

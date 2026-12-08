@@ -10,6 +10,7 @@ import { joinRoomOverMcp, leaveRoomOverMcp, type RoomJoin, type RoomLeave } from
 import { firstRunPrompt, reuseWakePrompt, wakePrompt } from './prompt.js';
 import type { SecretRegistry } from './redact.js';
 import { DEFAULT_MCP_ALIAS, deleteSeatStateFiles, isDaemonShimEntry, resolveMcpShimUrl, writeSeatFiles } from './seatFiles.js';
+import { SeatKeyring } from './seatKeys.js';
 import { reconcileAfterRestart, type DaemonState, type ProcessInspection, type SeatRecord } from './state.js';
 
 export { isDaemonShimEntry };
@@ -56,6 +57,11 @@ export interface WakeApi {
   progress(body: { claims: { claimId: string; status: 'resume_started' | 'resume_failed' }[] }): Promise<unknown>;
   /** Drop the wake binding so room @ no longer targets this seat. Optional for tests. */
   unregister?(body: { seatId: string }): Promise<unknown>;
+  /**
+   * Point the cloud seat at sha256(derivedKey). Device-authenticated.
+   * Production always sends this. Test doubles may omit it.
+   */
+  rekey?(body: { seatId: string; seatKeyHash: string }): Promise<{ rekeyed: true; seatId: string }>;
 }
 
 export interface RunLock {
@@ -122,6 +128,11 @@ export interface WakeDaemonOptions {
   env?: Record<string, string>;
   adapterCommand?: string | ((adapterId: string) => string);
   credentials?: CredentialStore;
+  /**
+   * In-memory seat-key master. Tests may inject one; production creates a fresh
+   * keyring (new master) on every daemon process.
+   */
+  keyring?: SeatKeyring;
   server?: string;
   stateDir?: string;
   /** Root for rooms/<code>/<seat>/ (AGENTS.md + shared rules). Defaults to sibling of stateDir: …/rooms. */
@@ -477,9 +488,20 @@ export class WakeDaemon {
   private readonly orphanKeepSince = new Map<string, number>();
   /** While deferring for live-listen grace, poll again soon instead of the busy floor. */
   private static readonly GRACE_BUSY_WAIT_MS = 1_000;
+  /** Derived keys for the current version. Memory only — never persisted. */
+  private readonly liveKeys = new Map<string, string>();
+  /**
+   * Processes spawned by a previous daemon (old master) or still running across
+   * rotate(). Their env holds a key this process cannot keep valid. The next
+   * wake stops them and resumes with a fresh env instead of injecting.
+   */
+  private readonly staleEnvSeats = new Set<string>();
+  private startupDone = false;
+  readonly keyring: SeatKeyring;
 
   constructor(options: WakeDaemonOptions) {
     this.options = options;
+    this.keyring = options.keyring ?? new SeatKeyring();
     const resolve = options.adapterCommand
       ?? ((adapterId: string) => options.adapters.get(adapterId)?.command ?? adapterId);
     this.options.state = reconcileAfterRestart(options.state, options.inspect, resolve);
@@ -726,6 +748,7 @@ export class WakeDaemon {
   }
 
   async run(): Promise<void> {
+    await this.startup();
     await this.releaseStaleLocks();
     await this.recoverDeadInFlight();
     const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>(resolve => {
@@ -757,18 +780,36 @@ export class WakeDaemon {
     let joined: Awaited<ReturnType<RoomJoin>> | undefined;
     let registered: { roomInstanceId: string; seatId: string; scanFrom: number } | undefined;
     let seatName = input.name;
+    /** Key that currently matches the cloud hash. Server key until rekey, then derived. */
+    let leaveKey = '';
     try {
       joined = await withTimeout(join({
         server: input.server, code: input.code, name: input.name, inviteCode: input.inviteCode,
       }), 20_000, 'join_timeout');
       seatName = joined.name || joined.yourName || input.name;
       this.logLine(`[host] join roomCode=${input.code} name=${seatName}`);
-      registered = await withTimeout(this.options.api.register({
-        code: input.code, name: seatName, seatKey: joined.seatKey, cursor: joined.cursor,
-      }), 20_000, 'register_timeout');
+      {
+        // Server-issued key is used once, for register. Redact it so a failed
+        // register cannot print it, then drop it. It is never stored.
+        const serverKey = joined.seatKey;
+        leaveKey = serverKey;
+        if (serverKey) this.options.secrets?.add(serverKey);
+        registered = await withTimeout(this.options.api.register({
+          code: input.code, name: seatName, seatKey: serverKey, cursor: joined.cursor,
+        }), 20_000, 'register_timeout');
+        joined = { ...joined, seatKey: '' };
+      }
       this.logLine(`[host] registered roomCode=${input.code} seatId=${registered.seatId}`);
-      this.options.secrets?.add(joined.seatKey);
-      await this.options.credentials?.set(`seat:${registered.seatId}`, joined.seatKey);
+      const derived = this.seatKeyFor({
+        seatId: registered.seatId,
+        code: input.code,
+        roomInstanceId: registered.roomInstanceId,
+        adapterId: input.adapterId,
+      });
+      this.options.secrets?.add(derived);
+      await this.publishSeatKey(registered.seatId, derived);
+      this.liveKeys.set(registered.seatId, derived);
+      leaveKey = derived;
       let rulesPath: string | undefined;
       let seatDir: string | undefined;
       const roomsDir = this.roomsDir();
@@ -785,7 +826,7 @@ export class WakeDaemon {
             name: seatName,
             seatId: registered.seatId,
             adapterId: input.adapterId,
-            seatKey: joined.seatKey,
+            seatKey: '',
             mcpShimUrl: resolveMcpShimUrl(process.env),
             agyBaseUrl,
           });
@@ -797,7 +838,7 @@ export class WakeDaemon {
         }
       }
       const prompt = firstRunPrompt({
-        code: input.code, name: seatName, readFrom: joined.cursor, seatKey: joined.seatKey,
+        code: input.code, name: seatName, readFrom: joined.cursor, seatKey: derived,
         rulesPath,
         mcpServer: input.adapterId === 'agy' ? DEFAULT_MCP_ALIAS : undefined,
       });
@@ -821,7 +862,7 @@ export class WakeDaemon {
         prompt,
         promptDelivery: input.adapterId === 'cursor-agent' ? delivery : 'argv',
         model: input.model,
-        env: await this.childEnv(registered.seatId, input.code, seatName, input.server, joined.seatKey, joined.cursor, {
+        env: await this.childEnv(registered.seatId, input.code, seatName, input.server, derived, joined.cursor, {
           rulesPath, roomsDir: roomsDir ?? undefined, seatDir, adapterId: input.adapterId,
         }),
         logFile: this.logFile(registered.seatId),
@@ -859,6 +900,7 @@ export class WakeDaemon {
         joined,
         registered,
         leave,
+        leaveKey,
       });
       throw error;
     }
@@ -873,6 +915,8 @@ export class WakeDaemon {
     joined?: { seatKey: string };
     registered?: { seatId: string };
     leave: RoomLeave;
+    /** Cloud-matching key. Empty when join never returned one. */
+    leaveKey?: string;
   }): Promise<void> {
     const seatId = input.registered?.seatId;
     if (seatId) {
@@ -885,8 +929,7 @@ export class WakeDaemon {
     // Only leave when join succeeded — otherwise there is no cloud seat to remove.
     if (input.joined && input.server && input.code && input.name) {
       try {
-        const seatKey = input.joined.seatKey
-          || (seatId ? await this.options.credentials?.get(`seat:${seatId}`) ?? '' : '');
+        const seatKey = input.leaveKey ?? '';
         this.logLine(`[host] rollback leave roomCode=${input.code} name=${input.name}`);
         await input.leave({ server: input.server, code: input.code, name: input.name, seatKey });
       } catch (error) {
@@ -922,17 +965,24 @@ export class WakeDaemon {
     this.logLine(`[leave] stopManagedSeat start roomCode=${seat.code} seatId=${seatId} pid=${seat.pid ?? 0}`);
     this.stoppedByUser.add(seatId);
     await this.stopLiveProcess(seat);
+    // Re-key while the binding still exists. Unregister is the fallback when
+    // there is no key the cloud will accept.
+    const leave = this.options.leaveRoom ?? leaveRoomOverMcp;
+    const server = this.options.server ?? '';
+    let seatKey = '';
+    try {
+      seatKey = await this.keyForLeave(seat);
+    } catch (error) {
+      this.logLine(`[leave] seat key unavailable roomCode=${seat.code} seatId=${seatId} reason=${messageOf(error)}`);
+    }
     try {
       await this.options.api.unregister?.({ seatId });
     } catch (error) {
       this.logLine(`[leave] unregister failed roomCode=${seat.code} seatId=${seatId} reason=${messageOf(error)}`);
       /* best-effort — room @ must not keep targeting a closed seat */
     }
-    const leave = this.options.leaveRoom ?? leaveRoomOverMcp;
-    const server = this.options.server ?? '';
     if (server && seat.code && seat.name) {
       try {
-        const seatKey = await this.options.credentials?.get(`seat:${seatId}`) ?? '';
         this.logLine(`[leave] room_leave start roomCode=${seat.code} seatId=${seatId}`);
         await leave({ server, code: seat.code, name: seat.name, seatKey });
         this.logLine(`[leave] room_leave done roomCode=${seat.code} seatId=${seatId}`);
@@ -1016,6 +1066,108 @@ export class WakeDaemon {
     return this.options.roomsDir || undefined;
   }
 
+  /**
+   * roomId prefers roomInstanceId (the incarnation register stored on the seat)
+   * and falls back to the room code when an older row has only `code`.
+   * agentId is adapterId only. SeatRecord has no profile id. `model` is not
+   * mixed in, so a model change does not rotate the key; swapping adapterId does.
+   */
+  seatKeyFor(seat: { seatId: string; code: string; roomInstanceId?: string; adapterId: string }): string {
+    const roomId = seat.roomInstanceId?.trim() || seat.code;
+    return this.keyring.derive({ roomId, seatId: seat.seatId, agentId: seat.adapterId });
+  }
+
+  /**
+   * Delete legacy credstore seat keys and mark processes inherited from a
+   * previous daemon. Those processes still hold the old env key. This master
+   * cannot reproduce it. The next wake stops them and resumes with the fresh
+   * key (see tryInjectWake). Idle seats are not killed here; they pick up the
+   * new key when they are resumed. Device credentials are left alone.
+   * Safe to call more than once: only the first call marks adopted seats, so a
+   * later startAgent is not treated as stale.
+   */
+  async startup(): Promise<void> {
+    for (const seat of this.options.state.seats) {
+      try { await this.options.credentials?.delete(`seat:${seat.seatId}`); }
+      catch { /* best effort — CredentialStore has no list(); ignore errors */ }
+    }
+    if (this.startupDone) return;
+    this.startupDone = true;
+    for (const seat of this.options.state.seats) {
+      if (seat.status === 'running' && seat.pid) this.staleEnvSeats.add(seat.seatId);
+    }
+    if (this.staleEnvSeats.size) {
+      this.logLine(`[seat-key] restart invalidated previous keys; relaunch on next wake seats=${[...this.staleEnvSeats].join(',')}`);
+    }
+  }
+
+  /**
+   * Bump the in-memory version, publish the new hash for every known seat, and
+   * stop live processes. The next wake resumes them with the new
+   * AGENT_ROOM_SEAT_KEY. Logs seat ids and the version only — never a key or
+   * the master. A daemon restart also invalidates every key, because the
+   * master is generated again and is not reloaded.
+   */
+  async rotateSeatKeys(): Promise<{ version: number; rekeyed: string[]; stopped: string[] }> {
+    const version = this.keyring.rotate();
+    this.liveKeys.clear();
+    const rekeyed: string[] = [];
+    const stopped: string[] = [];
+    this.logLine(`[seat-key] rotate start version=${version}`);
+    for (const seat of [...this.options.state.seats]) {
+      if (seat.status === 'revoked') continue;
+      if (seat.status === 'running' && seat.pid) this.staleEnvSeats.add(seat.seatId);
+      try {
+        const key = this.seatKeyFor(seat);
+        this.options.secrets?.add(key);
+        if (this.options.api.rekey) {
+          await this.publishSeatKey(seat.seatId, key);
+          rekeyed.push(seat.seatId);
+          this.logLine(`[seat-key] rekeyed roomCode=${seat.code} seatId=${seat.seatId} version=${version}`);
+        } else {
+          this.logLine(`[seat-key] rekey client missing roomCode=${seat.code} seatId=${seat.seatId}`);
+        }
+        this.liveKeys.set(seat.seatId, key);
+      } catch (error) {
+        this.liveKeys.delete(seat.seatId);
+        this.logLine(`[seat-key] rekey failed roomCode=${seat.code} seatId=${seat.seatId} reason=${messageOf(error)}`);
+      }
+      if (seat.status === 'running' && seat.pid) {
+        await this.stopLiveProcess(seat);
+        this.staleEnvSeats.delete(seat.seatId);
+        stopped.push(seat.seatId);
+        this.logLine(`[seat-key] stopped for respawn roomCode=${seat.code} seatId=${seat.seatId} version=${version}`);
+      }
+    }
+    try { await this.options.persist?.(this.options.state); }
+    catch (error) { this.logLine(`[seat-key] persist after rotate failed reason=${messageOf(error)}`); }
+    this.logLine(`[seat-key] rotate done version=${version} rekeyed=${rekeyed.length} stopped=${stopped.length}`);
+    return { version, rekeyed, stopped };
+  }
+
+  private async publishSeatKey(seatId: string, key: string): Promise<void> {
+    const rekey = this.options.api.rekey;
+    if (!rekey) return;
+    await rekey({ seatId, seatKeyHash: this.keyring.fingerprint(key) });
+  }
+
+  /** In-memory derived key, or derive + rekey so room_leave matches the cloud. */
+  private async keyForLeave(seat: SeatRecord): Promise<string> {
+    const cached = this.liveKeys.get(seat.seatId);
+    if (cached) return cached;
+    if (!seat.adapterId || !seat.seatId || !(seat.roomInstanceId?.trim() || seat.code)) return '';
+    const key = this.seatKeyFor(seat);
+    this.options.secrets?.add(key);
+    try {
+      await this.publishSeatKey(seat.seatId, key);
+    } catch (error) {
+      this.logLine(`[leave] rekey before leave failed roomCode=${seat.code} seatId=${seat.seatId} reason=${messageOf(error)}`);
+      return '';
+    }
+    this.liveKeys.set(seat.seatId, key);
+    return key;
+  }
+
   private async childEnv(
     seatId: string,
     code: string,
@@ -1025,7 +1177,7 @@ export class WakeDaemon {
     cursor?: number,
     files?: { rulesPath?: string; roomsDir?: string; seatDir?: string; adapterId?: string; mcpAlias?: string },
   ): Promise<Record<string, string>> {
-    const stored = seatKey ?? await this.options.credentials?.get(`seat:${seatId}`) ?? '';
+    const stored = seatKey ?? '';
     if (stored) this.options.secrets?.add(stored);
     const base = server || this.options.server || '';
     const env: Record<string, string> = {
@@ -1268,6 +1420,10 @@ export class WakeDaemon {
    * injection succeeded (caller must not kill/resume).
    */
   private async tryInjectWake(seat: SeatRecord, remote: WakeSeatView): Promise<boolean> {
+    if (this.staleEnvSeats.has(seat.seatId)) {
+      this.logLine(`[seat-key] adopted process has a stale key; relaunch roomCode=${seat.code} seatId=${seat.seatId}`);
+      return false;
+    }
     const write = this.options.writeSeatStdin;
     if (!write) return false;
     if (seat.status !== 'running' || !seat.pid || !this.options.inspect(seat.pid).alive) {
@@ -1295,11 +1451,9 @@ export class WakeDaemon {
       await this.options.lock.release(seat.seatId);
       return false;
     }
-    const seatKey = await this.options.credentials?.get(`seat:${seat.seatId}`) ?? '';
-    if (seatKey) this.options.secrets?.add(seatKey);
     // Short human wake only — seatKey lives in AGENT_ROOM_*; 动作游标 = since.
     const prompt = reuseWakePrompt({
-      code: seat.code, name: seat.name, readFrom: claimed.readFrom, seatKey,
+      code: seat.code, name: seat.name, readFrom: claimed.readFrom,
       triggers: claimed.triggers,
     });
     // Codex (Windows ConPTY) classifies a fast char burst as paste and keeps an
@@ -1419,8 +1573,8 @@ export class WakeDaemon {
       await this.options.lock.release(seat.seatId);
       return;
     }
-    const seatKey = await this.options.credentials?.get(`seat:${seat.seatId}`) ?? '';
-    if (seatKey) this.options.secrets?.add(seatKey);
+    const seatKey = this.seatKeyFor(seat);
+    this.options.secrets?.add(seatKey);
     const prompt = wakePrompt({
       code: seat.code, name: seat.name, readFrom: claimed.readFrom, gap: claimed.gap, seatKey,
       rulesPath: seat.rulesPath,
@@ -1431,6 +1585,8 @@ export class WakeDaemon {
     try {
       this.logLine(`[wake] resume start roomCode=${seat.code} seatId=${seat.seatId} adapter=${seat.adapterId} eventIds=${ok.map(c => c.eventId).join(',')}`);
       await this.options.api.progress({ claims: ok.map(claim => ({ claimId: claim.claimId!, status: 'resume_started' as const })) });
+      await this.publishSeatKey(seat.seatId, seatKey);
+      this.liveKeys.set(seat.seatId, seatKey);
       if (seat.adapterId === 'agy') {
         const roomsDir = this.roomsDir();
         if (roomsDir) {
@@ -1458,13 +1614,14 @@ export class WakeDaemon {
         cwd: seat.cwd,
         prompt,
         model: seat.model,
-        env: await this.childEnv(seat.seatId, seat.code, seat.name, this.options.server ?? '', undefined, claimed.readFrom, {
+        env: await this.childEnv(seat.seatId, seat.code, seat.name, this.options.server ?? '', seatKey, claimed.readFrom, {
           rulesPath: seat.rulesPath, roomsDir: this.roomsDir(), seatDir: seat.seatDir, adapterId: seat.adapterId,
         }),
         logFile: this.logFile(seat.seatId),
       });
       seat.pid = child.pid;
       seat.status = 'running';
+      this.staleEnvSeats.delete(seat.seatId);
       this.rememberInFlight(seat, claimed.wakeRunId, ok.map(claim => claim.claimId!));
       this.watchExit(seat.seatId, child.pid, child.exited);
       this.logLine(`[wake] resume launched roomCode=${seat.code} seatId=${seat.seatId} pid=${child.pid}`);

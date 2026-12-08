@@ -280,6 +280,10 @@ async function runDaemonLocked(statePath: string, mode: {
       }
     },
   });
+  // Drop legacy seat keys and mark processes inherited from the previous
+  // master. run() calls startup() again; the second call does not re-mark
+  // seats launched after this one.
+  await daemon.startup();
   if (mode.once) {
     const seat = await daemon.startAgent({ server, ...mode.once });
     return seat.seatId;

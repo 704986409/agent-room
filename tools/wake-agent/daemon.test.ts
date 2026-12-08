@@ -140,22 +140,26 @@ describe('wake daemon', () => {
     expect(child.calls[0]!.args.slice(0, 2)).toEqual(['-m', 'gpt-6-sol']);
     expect(child.calls[0]!.args).toContain('suppress_unstable_features_warning=true');
     expect(child.calls[0]!.args).toContain('mcp_servers.agent-room.default_tools_approval_mode="approve"');
-    expect(child.calls[0]!.args.at(-1)).toContain('seatKey: "super-secret-key"');
+    const key = daemon.seatKeyFor(seat);
+    expect(child.calls[0]!.args.at(-1)).toContain(`seatKey: ${JSON.stringify(key)}`);
+    expect(child.calls[0]!.args.at(-1)).not.toContain('super-secret-key');
     expect(child.calls[0]!.args.at(-1)).toContain('AGENT_ROOM_SEAT_KEY');
     expect(child.calls[0]!.args.at(-1)).toContain('AGENT_ROOM_CURSOR');
     expect(child.calls[0]!.args.join(' ')).not.toMatch(/dangerously|full-auto|--yolo|--force/);
     expect(child.calls[0]!.env).toMatchObject({
       AGENT_ROOM_MANAGED: '1', AGENT_ROOM_SERVER: 'http://127.0.0.1:9',
       AGENT_ROOM_BASE_URL: 'http://127.0.0.1:9', AGENT_ROOM_CODE: 'ABC-DEF-GHJ',
-      AGENT_ROOM_NAME: 'codex-a', AGENT_ROOM_SEAT_KEY: 'super-secret-key', AGENT_ROOM_CURSOR: '3',
+      AGENT_ROOM_NAME: 'codex-a', AGENT_ROOM_SEAT_KEY: key, AGENT_ROOM_CURSOR: '3',
     });
-    expect(await creds.get('seat:st_a')).toBe('super-secret-key');
+    expect(await creds.get('seat:st_a')).toBeUndefined();
     expect(client.registered[0]).toMatchObject({ seatKey: 'super-secret-key', cursor: 3 });
     const saved = await readState(path);
     expect(saved.seats[0]).toMatchObject({ sessionId: 'thr_9', model: 'gpt-6-sol' });
     expect(JSON.stringify(saved)).not.toContain('super-secret-key');
+    expect(JSON.stringify(saved)).not.toContain(key);
     expect((await stat(path)).mode & 0o777).toBe(0o600);
     expect(logs.join('\n')).not.toContain('super-secret-key');
+    expect(logs.join('\n')).not.toContain(key);
     expect(logs.join('\n')).toContain('[redacted]');
     expect(logs.join('\n')).toContain('AGENT_ROOM_SEAT_KEY');
     expect(client.calls).toEqual(['register']);
@@ -173,6 +177,7 @@ describe('wake daemon', () => {
       lock: new MemoryRunLock(),
       inspect: pid => ({ alive: pid > 0, cmdline: 'codex resume thr_9' }),
       log: line => logs.push(line),
+      secrets: new SecretRegistry(),
     });
     const first = daemon.tick();
     const second = daemon.tick();
@@ -196,7 +201,8 @@ describe('wake daemon', () => {
     const promptLog = logs.find(line => line.includes('since: 183'))!;
     expect(promptLog).toContain('第 120–182 条');
     expect(promptLog).not.toContain('secret body');
-    expect(promptLog).toContain('seatKey: ""');
+    expect(promptLog).toContain('seatKey: "[redacted]"');
+    expect(promptLog).not.toContain(daemon.seatKeyFor(daemon.seats[0]!));
     expect(promptLog).not.toContain('AGENT_ROOM_SEAT_KEY');
     expect(promptLog).not.toContain('super-secret');
     expect(client.calls).toContain('resume_started');
@@ -392,9 +398,12 @@ describe('wake daemon', () => {
       '-c', 'mcp_servers.airoom.bearer_token_env_var="AGENT_ROOM_SEAT_KEY"',
       expect.any(String),
     ]);
-    expect(child.calls[0]!.args.at(-1)).toContain('seatKey: "seat-key-secret"');
+    const resumedKey = daemon.seatKeyFor(daemon.seats.find(seat => seat.seatId === 'st_dead')!);
+    expect(child.calls[0]!.args.at(-1)).toContain(`seatKey: ${JSON.stringify(resumedKey)}`);
+    expect(child.calls[0]!.args.at(-1)).not.toContain('seat-key-secret');
     expect(child.calls[0]!.args.at(-1)).not.toContain('AGENT_ROOM_SEAT_KEY');
-    expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).toBe('seat-key-secret');
+    expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).toBe(resumedKey);
+    expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).not.toBe('seat-key-secret');
     expect(daemon.seats.find(seat => seat.seatId === 'st_dead')).toMatchObject({ status: 'running', sessionId: 'thr_9', model: 'gpt-6-sol' });
   });
 
@@ -428,7 +437,8 @@ describe('wake daemon', () => {
     expect(stopped).toEqual([4242]);
     expect(child.calls).toHaveLength(1);
     expect(child.calls[0]!.args[0]).toBe('resume');
-    expect(child.calls[0]!.args.at(-1)).toContain('seatKey: "seat-key-secret"');
+    expect(child.calls[0]!.args.at(-1)).toContain(`seatKey: ${JSON.stringify(daemon.seatKeyFor(daemon.seats[0]!))}`);
+    expect(child.calls[0]!.args.at(-1)).not.toContain('seat-key-secret');
     expect(daemon.seats[0]).toMatchObject({ status: 'running', sessionId: 'thr_9' });
     expect(daemon.seats[0]!.pid).not.toBe(4242);
   });
@@ -501,8 +511,9 @@ describe('local lock and http client', () => {
     });
     await client.poll();
     await client.progress({ claims: [{ claimId: 'cl', status: 'resume_started' }] });
+    await client.rekey?.({ seatId: 'st_a', seatKeyHash: 'ab'.repeat(32) });
     expect(seen.every(call => call.authorization === 'Bearer device-token')).toBe(true);
-    expect(seen.map(call => call.body.action)).toEqual(['poll', 'progress']);
+    expect(seen.map(call => call.body.action)).toEqual(['poll', 'progress', 'rekey']);
     expect(JSON.stringify(seen)).not.toContain('succeeded');
   });
 });
@@ -1075,7 +1086,7 @@ describe('state file round trip', () => {
       AGENT_ROOM_RULES_FILE: seat.rulesPath,
       AGENT_ROOM_ROOMS_DIR: roomsDir,
       AGENT_ROOM_SEAT_DIR: seat.seatDir,
-      AGENT_ROOM_SEAT_KEY: 'super-secret-key',
+      AGENT_ROOM_SEAT_KEY: daemon.seatKeyFor(seat),
       AGENT_ROOM_MCP_ALIAS: 'agent-room',
       AGENT_ROOM_ADAPTER: 'codex',
     });
@@ -2028,5 +2039,146 @@ describe('persisted in-flight wakes', () => {
     expect(daemon.seats[0]!.claimIds).toBeUndefined();
     expect(daemon.seats[0]!.wakeRunId).toBeUndefined();
     expect((await readState(path)).seats[0]!.claimIds).toBeUndefined();
+  });
+});
+
+describe('derived seat keys', () => {
+  it('registers the server key once, rekeys the derived key before launch, and does not persist it', async () => {
+    const child = spawner([THREAD]);
+    const order: string[] = [];
+    const rekeys: { seatId: string; seatKeyHash: string }[] = [];
+    const client = api();
+    const register = client.register.bind(client);
+    client.register = async body => { order.push('register'); return register(body); };
+    client.rekey = async body => {
+      order.push('rekey');
+      rekeys.push(body);
+      return { rekeyed: true, seatId: body.seatId };
+    };
+    const creds = new MemoryCredentialStore();
+    const sets: string[] = [];
+    const credentials = {
+      get: (key: string) => creds.get(key),
+      set: async (key: string, value: string) => { sets.push(key); await creds.set(key, value); },
+      delete: (key: string) => creds.delete(key),
+    };
+    const inner = child.spawn.bind(child);
+    child.spawn = (command, args, opts) => { order.push('launch'); return inner(command, args, opts); };
+    const logs: string[] = [];
+    const daemon = new WakeDaemon({
+      api: client,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: true, cmdline: 'codex' }),
+      log: line => logs.push(line),
+      credentials,
+      secrets: new SecretRegistry(),
+      server: 'http://127.0.0.1:9',
+      joinRoom: async () => { order.push('join'); return { seatKey: 'super-secret-key', cursor: 3, name: 'codex-a' }; },
+    });
+    const seat = await daemon.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'codex-a',
+      cwd: '/work', adapterId: 'codex', model: 'gpt-6-sol',
+    });
+    const key = daemon.seatKeyFor(seat);
+    const otherModel = daemon.seatKeyFor({ ...seat, model: 'other-model' } as typeof seat);
+    expect(order).toEqual(['join', 'register', 'rekey', 'launch']);
+    expect(sets.filter(item => item.startsWith('seat:'))).toEqual([]);
+    expect(client.registered[0]).toMatchObject({ seatKey: 'super-secret-key', cursor: 3 });
+    expect(key).not.toBe('super-secret-key');
+    expect(otherModel).toBe(key);
+    expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).toBe(key);
+    expect(rekeys).toEqual([{ seatId: 'st_a', seatKeyHash: daemon.keyring.fingerprint(key) }]);
+    expect(JSON.stringify(seat)).not.toContain(key);
+    expect(logs.join('\n')).not.toContain(key);
+    expect(logs.join('\n')).not.toContain('super-secret-key');
+    expect(daemon.seatKeyFor({ ...seat, adapterId: 'cursor-agent' })).not.toBe(key);
+    expect(daemon.seatKeyFor({ ...seat, code: 'OTHER', roomInstanceId: seat.roomInstanceId })).toBe(key);
+    expect(daemon.seatKeyFor({ ...seat, roomInstanceId: undefined })).not.toBe(key);
+  });
+
+  it('deletes legacy seat credentials on startup and relaunches an adopted process on the next wake', async () => {
+    const child = spawner([THREAD]);
+    const creds = new MemoryCredentialStore();
+    await creds.set('seat:st_a', 'legacy-seat-key-value');
+    await creds.set('device:https://example.test', 'device-token-value');
+    const order: string[] = [];
+    const rekeys: { seatId: string; seatKeyHash: string }[] = [];
+    const surface = api();
+    surface.rekey = async body => {
+      order.push('rekey');
+      rekeys.push(body);
+      return { rekeyed: true, seatId: body.seatId };
+    };
+    const inner = child.spawn.bind(child);
+    child.spawn = (command, args, opts) => { order.push('launch'); return inner(command, args, opts); };
+    const writes: string[] = [];
+    let alive = true;
+    const stopped: number[] = [];
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(child, codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC-DEF-GHJ', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 4242,
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive, cmdline: 'codex' }),
+      credentials: creds,
+      server: 'http://127.0.0.1:9',
+      secrets: new SecretRegistry(),
+      stopProcess: pid => { stopped.push(pid); alive = false; },
+      injectEnterDelayMs: 0,
+      writeSeatStdin: (_seatId, data) => { writes.push(data); return true; },
+    });
+    await daemon.startup();
+    expect(await creds.get('seat:st_a')).toBeUndefined();
+    expect(await creds.get('device:https://example.test')).toBe('device-token-value');
+    await daemon.tick();
+    const key = daemon.seatKeyFor(daemon.seats[0]!);
+    expect(writes).toEqual([]);
+    expect(stopped).toEqual([4242]);
+    expect(order).toEqual(['rekey', 'launch']);
+    expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).toBe(key);
+    expect(child.calls[0]!.env.AGENT_ROOM_SEAT_KEY).not.toBe('legacy-seat-key-value');
+    expect(rekeys).toEqual([{ seatId: 'st_a', seatKeyHash: daemon.keyring.fingerprint(key) }]);
+  });
+
+  it('rotate bumps the version, rekeys every seat, and stops a live process', async () => {
+    let alive = true;
+    const stopped: number[] = [];
+    const rekeys: { seatId: string; seatKeyHash: string }[] = [];
+    const logs: string[] = [];
+    const surface = api();
+    surface.rekey = async body => {
+      rekeys.push(body);
+      return { rekeyed: true, seatId: body.seatId };
+    };
+    const daemon = new WakeDaemon({
+      api: surface,
+      adapters: new Map([['codex', new CodexCliAdapter(spawner([THREAD]), codexOpts)]]),
+      state: { seats: [{
+        seatId: 'st_a', code: 'ABC', name: 'codex-a', adapterId: 'codex', model: 'gpt-6-sol',
+        sessionId: 'thr_9', cwd: '/work', status: 'running', pid: 9,
+      }] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive, cmdline: 'codex' }),
+      stopProcess: pid => { stopped.push(pid); alive = false; },
+      log: line => logs.push(line),
+      secrets: new SecretRegistry(),
+    });
+    const before = daemon.seatKeyFor(daemon.seats[0]!);
+    const result = await daemon.rotateSeatKeys();
+    const after = daemon.seatKeyFor(daemon.seats[0]!);
+    expect(result).toEqual({ version: 2, rekeyed: ['st_a'], stopped: ['st_a'] });
+    expect(after).not.toBe(before);
+    expect(rekeys).toEqual([{ seatId: 'st_a', seatKeyHash: daemon.keyring.fingerprint(after) }]);
+    expect(stopped).toEqual([9]);
+    expect(daemon.seats[0]).toMatchObject({ status: 'idle', pid: undefined });
+    const text = logs.join('\n');
+    expect(text).toContain('[seat-key] rotate done version=2');
+    expect(text).not.toContain(before);
+    expect(text).not.toContain(after);
   });
 });

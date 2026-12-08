@@ -688,6 +688,14 @@ export async function startControlServer(options: ControlServerOptions): Promise
       send(res, 200, { ok: true, deviceId: paired.deviceId });
       return;
     }
+    if (url.pathname === '/api/seat-keys/rotate') {
+      // Control token already checked above. Bumps the in-memory version,
+      // rekeys every known seat, and stops live processes so the next wake
+      // respawns them with the new AGENT_ROOM_SEAT_KEY. Response has no key.
+      const rotated = await options.daemon.rotateSeatKeys();
+      send(res, 200, rotated, undefined, cors);
+      return;
+    }
     if (url.pathname === '/api/unpair') {
       const serverUrl = options.server ?? options.daemon.state.device?.server;
       await (options.unpair ?? unpair)(serverUrl, pairingDeps());

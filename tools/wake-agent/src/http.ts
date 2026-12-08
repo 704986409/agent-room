@@ -53,5 +53,6 @@ export function createHttpWakeApi(
     renew: body => post({ action: 'renew', ...body }),
     progress: body => post({ action: 'progress', ...body }),
     unregister: body => post({ action: 'unregister', ...body }),
+    rekey: body => post({ action: 'rekey', ...body }) as Promise<{ rekeyed: true; seatId: string }>,
   };
 }

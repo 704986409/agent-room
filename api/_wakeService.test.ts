@@ -4,6 +4,7 @@ import type { Message, Participant, Room } from '@agent-room/shared';
 import { MapDeviceAuthenticator, RedisDeviceAuthenticator, deviceCredentialHash } from './_wakeDevice.js';
 import { markRebindRequired, removeManagedSeat, POLL_SNAPSHOT_SCRIPT } from './_wakeBind.js';
 import { generateForCommittedMessage, WakeService } from './_wakeService.js';
+import { verifySeat } from './_wakeCore.js';
 import { WakeTestRedis } from './_wakeTestRedis.js';
 
 const CODE = 'ABC-DEF-GHJ';
@@ -449,5 +450,85 @@ describe('acked awaiting reply', () => {
     now += 10_000;
     await api.poll('dev-a');
     expect((await api.store.get('wk:ri_1:0:st_a'))?.state).toBe('ACKED');
+  });
+});
+
+describe('wake rekey', () => {
+  const NEW = 'derived-seat-key';
+  const NEW_HASH = hash(NEW);
+
+  function bindingOf(redis: WakeTestRedis) {
+    return JSON.parse(redis.values.get('wake-bind:st_a')!) as { seatKeyHash: string; status: string; deviceId: string };
+  }
+
+  function participantHash(redis: WakeTestRedis): string {
+    const stored = JSON.parse(redis.values.get(`room:${CODE}`)!) as Room;
+    return stored.participants.find(person => person.seatId === 'st_a')!.seatKeyHash!;
+  }
+
+  it('lets the owning device replace the seat hash and rejects everyone else', async () => {
+    const redis = new WakeTestRedis();
+    const api = service(redis);
+    seed(redis, room(), [], 4);
+    await api.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    expect(participantHash(redis)).toBe(hash(KEY));
+
+    const lines: string[] = [];
+    const orig = console.info;
+    console.info = (msg?: unknown, ...rest: unknown[]) => { lines.push([msg, ...rest].map(String).join(' ')); };
+    let body: unknown;
+    try {
+      body = await api.rekey('dev-a', { seatId: 'st_a', seatKeyHash: NEW_HASH });
+    } finally {
+      console.info = orig;
+    }
+    expect(body).toEqual({ rekeyed: true, seatId: 'st_a' });
+    expect(participantHash(redis)).toBe(NEW_HASH);
+    expect(bindingOf(redis)).toMatchObject({ seatKeyHash: NEW_HASH, status: 'active', deviceId: 'dev-a' });
+    const log = lines.join('\n');
+    expect(log).toContain('roomCode=ABC-DEF-GHJ');
+    expect(log).toContain('seatId=st_a');
+    expect(log).not.toContain(NEW);
+    expect(log).not.toContain(NEW_HASH);
+    expect(log).not.toContain(KEY);
+
+    const authority = {
+      roomInstanceId: 'ri_1', seatId: 'st_a', name: 'codex-a', seatKeyHash: participantHash(redis),
+    };
+    expect(verifySeat(authority, 'codex-a', KEY)).toBe(false);
+    expect(verifySeat(authority, 'codex-a', NEW)).toBe(true);
+    await expect(api.store.sleep(CODE, 'codex-a', KEY, 0, 2_000)).rejects.toThrow('seat_unauthorized');
+    expect(await api.store.sleep(CODE, 'codex-a', NEW, 0, 2_000)).toMatchObject({ seatId: 'st_a', cursor: 0 });
+
+    const other = new WakeTestRedis();
+    const otherApi = service(other);
+    seed(other, room(), [], 1);
+    await otherApi.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    expect(await otherApi.handle('Bearer token-b', { action: 'rekey', seatId: 'st_a', seatKeyHash: NEW_HASH }))
+      .toMatchObject({ status: 403, body: { error: 'not_bound' } });
+    expect(participantHash(other)).toBe(hash(KEY));
+    expect(await otherApi.handle(undefined, { action: 'rekey', seatId: 'st_a', seatKeyHash: NEW_HASH }))
+      .toMatchObject({ status: 401, body: { error: 'unauthorized' } });
+
+    await markRebindRequired(other, 'st_a');
+    expect(await otherApi.rekey('dev-a', { seatId: 'st_a', seatKeyHash: NEW_HASH })).toEqual({ rekeyed: true, seatId: 'st_a' });
+    expect(bindingOf(other).status).toBe('active');
+    expect(participantHash(other)).toBe(NEW_HASH);
+  });
+
+  it('rejects a malformed hash and a seat this device does not own', async () => {
+    const redis = new WakeTestRedis();
+    const api = service(redis);
+    seed(redis, room(), [], 1);
+    await api.register('dev-a', { code: CODE, name: 'codex-a', seatKey: KEY, cursor: 0 });
+    for (const seatKeyHash of ['', 'ABC', 'g'.repeat(64), 'A'.repeat(64), NEW_HASH.slice(0, 63), NEW_HASH.toUpperCase()]) {
+      expect(await api.handle('Bearer token-a', { action: 'rekey', seatId: 'st_a', seatKeyHash }))
+        .toMatchObject({ status: 400, body: { error: 'bad_request' } });
+    }
+    expect(await api.handle('Bearer token-a', { action: 'rekey', seatId: '', seatKeyHash: NEW_HASH }))
+      .toMatchObject({ status: 400, body: { error: 'bad_request' } });
+    expect(await api.handle('Bearer token-a', { action: 'rekey', seatId: 'st_missing', seatKeyHash: NEW_HASH }))
+      .toMatchObject({ status: 403, body: { error: 'not_bound' } });
+    expect(participantHash(redis)).toBe(hash(KEY));
   });
 });
