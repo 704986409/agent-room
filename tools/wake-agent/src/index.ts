@@ -254,6 +254,8 @@ async function runDaemonLocked(statePath: string, mode: {
     env: { AGENT_ROOM_MANAGED: '1' },
     server,
     credentials,
+    userHome: homedir(),
+    run: processRunner(),
     stateDir,
     roomsDir: process.env.AGENT_ROOM_ROOMS_DIR?.trim() || defaultRoomsDir(stateDir),
     secrets,

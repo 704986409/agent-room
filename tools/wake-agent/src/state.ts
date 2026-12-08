@@ -35,9 +35,17 @@ export interface DeviceRecord {
   pairedAt: string;
 }
 
+/** Per-adapter isolation. API keys stay in the credential store, never here. */
+export interface AgentIsolation {
+  authMode?: 'shared' | 'copy' | 'env';
+  /** agy only. Default false. Moves HOME/USERPROFILE (and Windows APPDATA) into the seat agy-home. */
+  isolateHome?: boolean;
+}
+
 export interface DaemonState {
   seats: SeatRecord[];
   device?: DeviceRecord;
+  agents?: Record<string, AgentIsolation>;
 }
 
 export function emptyState(): DaemonState {

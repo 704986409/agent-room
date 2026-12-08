@@ -285,7 +285,12 @@ export function managedApprovalArgs(adapterId: string, env?: Record<string, stri
     // Pre-trust seat/rooms cwd so Windows elevated sandbox + trust prompt do not
     // strand firstRun when the working directory is under D:\Agent Room\rooms.
     const seen = new Set<string>();
-    for (const dir of [env?.AGENT_ROOM_SEAT_DIR, env?.AGENT_ROOM_ROOMS_DIR]) {
+    // CODEX_HOME already trusts only the seat workdir. Do not also trust the
+    // rooms parent, which contains every other seat.
+    const trustDirs = env?.CODEX_HOME?.trim()
+      ? [env.AGENT_ROOM_SEAT_DIR]
+      : [env?.AGENT_ROOM_SEAT_DIR, env?.AGENT_ROOM_ROOMS_DIR];
+    for (const dir of trustDirs) {
       const trust = codexProjectTrustArg(dir);
       if (!trust || seen.has(trust)) continue;
       seen.add(trust);
@@ -374,14 +379,15 @@ export function wrapInTerminal(
 }
 
 export interface SessionWaiter {
-  (input: { cwd: string; sinceMs: number; timeoutMs?: number }): Promise<string>;
+  (input: { cwd: string; sinceMs: number; timeoutMs?: number; home?: string; codexHome?: string }): Promise<string>;
 }
 
-export function waitForCodexSession(input: { cwd: string; sinceMs: number; timeoutMs?: number; home?: string }): Promise<string> {
+export function waitForCodexSession(input: { cwd: string; sinceMs: number; timeoutMs?: number; home?: string; codexHome?: string }): Promise<string> {
   const home = input.home ?? homedir();
   const timeoutMs = input.timeoutMs ?? 30_000;
   const deadline = Date.now() + timeoutMs;
-  const sessionsRoot = join(home, '.codex', 'sessions');
+  const codexHome = input.codexHome?.trim();
+  const sessionsRoot = codexHome ? join(codexHome, 'sessions') : join(home, '.codex', 'sessions');
   return new Promise((resolve, reject) => {
     const tick = () => {
       try {
@@ -476,15 +482,16 @@ function safeList(dir: string): string[] {
   try { return readdirSync(dir); } catch { return []; }
 }
 
-export type CreateChat = (cwd?: string) => Promise<string>;
+export type CreateChat = (cwd?: string, env?: NodeJS.ProcessEnv) => Promise<string>;
 
 /** `cursor-agent create-chat` prints a UUID and exits. Used so interactive launch already has a session id. */
-export function cursorCreateChat(command = 'cursor-agent', timeoutMs = 15_000, cwd?: string): Promise<string> {
+export function cursorCreateChat(command = 'cursor-agent', timeoutMs = 15_000, cwd?: string, env?: NodeJS.ProcessEnv): Promise<string> {
   const resolved = resolveCommand(command) ?? command;
   return new Promise((resolve, reject) => {
     const spec = spawnCommand(resolved, ['create-chat']);
     const child = spawn(spec.command, spec.args, {
       cwd,
+      env: env ? { ...process.env, ...env } : undefined,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: spec.windowsHide,
       ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
@@ -592,8 +599,8 @@ export class CliAdapter implements LauncherAdapter {
     this.assertModel(opts.model);
     let sessionId: string | undefined;
     if (this.id === 'cursor-agent') {
-      const create = this.createChat ?? ((dir?: string) => cursorCreateChat(this.executable(), 15_000, dir));
-      sessionId = await create(opts.cwd);
+      const create = this.createChat ?? ((dir?: string, env?: NodeJS.ProcessEnv) => cursorCreateChat(this.executable(), 15_000, dir, env));
+      sessionId = await create(opts.cwd, opts.env);
     }
     const delivery = opts.promptDelivery ?? 'argv';
     const argvPrompt = delivery === 'argv' ? opts.prompt : '';
@@ -606,8 +613,8 @@ export class CliAdapter implements LauncherAdapter {
       stdinSubmit: delivery === 'stdin',
     });
     if (!sessionId) {
-      if (this.id === 'codex') sessionId = await this.waitCodexSession({ cwd: opts.cwd, sinceMs });
-      else if (this.id === 'agy') sessionId = await this.waitAgyConversation({ cwd: opts.cwd, sinceMs });
+      if (this.id === 'codex') sessionId = await this.waitCodexSession({ cwd: opts.cwd, sinceMs, codexHome: opts.env.CODEX_HOME });
+      else if (this.id === 'agy') sessionId = await this.waitAgyConversation({ cwd: opts.cwd, sinceMs, home: opts.env.AGENT_ROOM_AGY_HOME });
       else {
         // Headless-style parse kept as last resort for adapters that still emit JSON.
         sessionId = await readSession(child, chunk => this.parseSessionId(chunk));
@@ -625,7 +632,12 @@ export class CliAdapter implements LauncherAdapter {
   }
 
   private withManaged(args: readonly string[], env: Record<string, string>): string[] {
-    const extra = env.AGENT_ROOM_MANAGED === '1' ? [...managedApprovalArgs(this.id, env)] : [];
+    const extra: string[] = [];
+    if (this.id === 'agy') {
+      const settings = env.AGENT_ROOM_AGY_SETTINGS?.trim();
+      if (settings && !/[\r\n\0]/.test(settings)) extra.push('--settings', settings);
+    }
+    if (env.AGENT_ROOM_MANAGED === '1') extra.push(...managedApprovalArgs(this.id, env));
     if (extra.length === 0) return [...args];
     const last = args[args.length - 1] ?? '';
     const lastIsPrompt = last !== '' && !last.startsWith('-');

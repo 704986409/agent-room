@@ -149,6 +149,32 @@
       <p class="muted">使用安装包内的 MCP 运行时。</p>
       <div id="mcp" class="muted">尚未检测</div>
     </section>
+    <section>
+      <h2>座位配置隔离</h2>
+      <p class="muted">每个座位使用独立 CLI 配置目录。默认：cursor-agent shared（登录文件不在 CURSOR_CONFIG_DIR）、codex copy、agy shared。agy 的 isolateHome 默认关闭。API key 只写入本机凭据库，不会进状态文件，也不会显示在这里。</p>
+      <form id="agent-isolation">
+        <label>适配器
+          <select name="adapterId" id="iso-adapter">
+            <option value="cursor-agent">cursor-agent</option>
+            <option value="codex">codex</option>
+            <option value="agy">agy</option>
+          </select>
+        </label>
+        <label>登录方式
+          <select name="authMode" id="iso-auth">
+            <option value="">默认</option>
+            <option value="shared">shared</option>
+            <option value="copy">copy</option>
+            <option value="env">env</option>
+          </select>
+        </label>
+        <label>agy isolateHome <input name="isolateHome" id="iso-home" type="checkbox"></label>
+        <label>API key（env，留空不改） <input name="apiKey" id="iso-key" type="password" autocomplete="off"></label>
+        <label>清除已存 API key <input id="iso-clear" type="checkbox"></label>
+        <button type="submit">保存隔离设置</button>
+      </form>
+      <p id="iso-status" class="muted"></p>
+    </section>
     <section class="term-section">
       <h2>终端（嵌入）</h2>
       <p class="muted">默认用本机 PTY 嵌在页面里跑各托管 CLI（Codex、cursor-agent、agy），不再弹出系统 CMD。设置 <code>AGENT_ROOM_TERMINAL=system</code> 可对所有适配器退回旧行为。桌面端可「弹出」，或按住「拖出」移动超过约 48px 拖到独立窗口。关闭窗口或「收回」会回到本面板，不会结束进程。再次弹出同一座位会恢复上次窗口位置和大小。</p>
@@ -315,11 +341,45 @@
           ' <button type="button" data-target="' + esc(tool.id) + '">' + label + '</button></div>';
       }).join('');
       await refreshLogsOnly();
+      isolationAgents = status.agents || {};
+      renderIsolation(isolationAgents);
       await refreshTerminals();
       seatSnapshots = status.seats || [];
       renderSeatStatus();
     }
 
+    function renderIsolation(agents) {
+      const id = document.getElementById('iso-adapter').value;
+      const row = agents[id] || {};
+      const auth = document.getElementById('iso-auth');
+      auth.value = row.usingDefaultAuthMode ? '' : (row.authMode || '');
+      document.getElementById('iso-home').checked = !!row.isolateHome;
+      const note = document.getElementById('iso-status');
+      note.textContent = id + ' · ' + (row.authMode || 'shared') + (row.usingDefaultAuthMode ? '（默认）' : '') +
+        (row.isolateHome ? ' · isolateHome' : '') +
+        (row.hasApiKey ? ' · 已保存 API key' : '');
+    }
+    let isolationAgents = {};
+    document.getElementById('iso-adapter').addEventListener('change', () => renderIsolation(isolationAgents));
+    document.getElementById('agent-isolation').addEventListener('submit', async event => {
+      event.preventDefault();
+      const adapterId = document.getElementById('iso-adapter').value;
+      const authMode = document.getElementById('iso-auth').value;
+      const body = {
+        adapterId,
+        authMode,
+        isolateHome: document.getElementById('iso-home').checked,
+      };
+      const apiKey = document.getElementById('iso-key').value;
+      if (document.getElementById('iso-clear').checked) body.apiKey = '';
+      else if (apiKey) body.apiKey = apiKey;
+      try {
+        await api('/api/agent-settings', { method: 'POST', body });
+        document.getElementById('iso-key').value = '';
+        document.getElementById('iso-clear').checked = false;
+        await refresh();
+      } catch (error) { showError(error); }
+    });
     adapterSelect.addEventListener('change', () => fillModels(adapterSelect.value));
     document.getElementById('pair-code').addEventListener('submit', async event => {
       event.preventDefault();

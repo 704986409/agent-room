@@ -14,6 +14,7 @@ import { installMcp, mcpStatus, pairedServerUrl } from './mcpconfig.js';
 import { mcpHttpUrl, mergeShimBatch, rewriteMcpPostBodyForSeatKey, seatKeyFromAuthHeader } from './mcpSeatShim.js';
 import { deviceCredentialKey, pairComplete, pairWithLogin, restoreDeviceFromCredential, serverOrigin, unpair, whoami, type PairingDeps } from './pairing.js';
 import type { SecretRegistry } from './redact.js';
+import { agentApiKeyName, defaultAuthMode, type SeatAuthMode } from './seatConfig.js';
 import { writeState, type DaemonState } from './state.js';
 import { readOsClipboardText } from './clipboard.js';
 import { agyModelsCapturePending, agyModelsTimeoutFor, getLiveModels, invalidateAgyModelCache, modelsForAdapter, refreshAdapterModels } from './modelsList.js';
@@ -809,6 +810,11 @@ export async function startControlServer(options: ControlServerOptions): Promise
       send(res, 200, { ok: true, seat }, undefined, cors);
       return;
     }
+    if (url.pathname === '/api/agent-settings') {
+      const saved = await saveAgentSettings(body);
+      send(res, saved.status, saved.body, undefined, cors);
+      return;
+    }
     if (url.pathname === '/api/desktop/cli-login') {
       const started = await startCliLogin(body);
       send(res, started.status, started.body, undefined, cors);
@@ -1209,7 +1215,71 @@ export async function startControlServer(options: ControlServerOptions): Promise
         startedAt: seat.startedAt,
       })),
       adapters,
+      agents: await agentSettingsView(),
       seatStates: listSeatStates(),
+    };
+  }
+
+  async function agentSettingsView(): Promise<Record<string, { authMode: SeatAuthMode; isolateHome: boolean; hasApiKey: boolean; usingDefaultAuthMode: boolean }>> {
+    const stored = options.daemon.state.agents ?? {};
+    const view: Record<string, { authMode: SeatAuthMode; isolateHome: boolean; hasApiKey: boolean; usingDefaultAuthMode: boolean }> = {};
+    for (const id of ['cursor-agent', 'codex', 'agy']) {
+      const row = stored[id];
+      const isolateHome = row?.isolateHome === true;
+      let hasApiKey = false;
+      try { hasApiKey = Boolean((await options.credentials.get(agentApiKeyName(id)))?.trim()); }
+      catch { hasApiKey = false; }
+      view[id] = {
+        authMode: row?.authMode ?? defaultAuthMode(id, isolateHome),
+        isolateHome,
+        hasApiKey,
+        usingDefaultAuthMode: !row?.authMode,
+      };
+    }
+    return view;
+  }
+
+  async function saveAgentSettings(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+    const adapterId = typeof body.adapterId === 'string' ? body.adapterId.trim() : '';
+    if (adapterId !== 'cursor-agent' && adapterId !== 'codex' && adapterId !== 'agy') {
+      return { status: 400, body: { error: 'adapter_id' } };
+    }
+    const agents = { ...(options.daemon.state.agents ?? {}) };
+    const row = { ...(agents[adapterId] ?? {}) };
+    if ('authMode' in body) {
+      const mode = body.authMode;
+      if (mode === '' || mode === null) delete row.authMode;
+      else if (mode === 'shared' || mode === 'copy' || mode === 'env') row.authMode = mode;
+      else return { status: 400, body: { error: 'auth_mode' } };
+    }
+    if ('isolateHome' in body) row.isolateHome = body.isolateHome === true;
+    agents[adapterId] = row;
+    options.daemon.state.agents = agents;
+    let hasApiKey = false;
+    if ('apiKey' in body) {
+      const key = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      if (key) {
+        options.secrets.add(key);
+        await options.credentials.set(agentApiKeyName(adapterId), key);
+        hasApiKey = true;
+      } else {
+        try { await options.credentials.delete(agentApiKeyName(adapterId)); } catch { /* ignore */ }
+      }
+    } else {
+      try { hasApiKey = Boolean((await options.credentials.get(agentApiKeyName(adapterId)))?.trim()); }
+      catch { hasApiKey = false; }
+    }
+    await writeState(options.statePath, options.daemon.state);
+    const isolateHome = row.isolateHome === true;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        adapterId,
+        authMode: row.authMode ?? defaultAuthMode(adapterId, isolateHome),
+        isolateHome,
+        hasApiKey,
+      },
     };
   }
 

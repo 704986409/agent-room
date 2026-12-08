@@ -133,3 +133,34 @@ export async function leaveRoomOverMcp(input: RoomLeaveInput): Promise<void> {
     arguments: args,
   });
 }
+
+export interface RoomSendInput {
+  server: string;
+  code: string;
+  name: string;
+  text: string;
+  seatKey: string;
+  kind?: 'status' | 'message';
+}
+
+export type RoomSend = (input: RoomSendInput) => Promise<void>;
+
+/** Status/message over the hosted MCP endpoint. Tests inject a fake instead of calling this. */
+export async function sendRoomOverMcp(input: RoomSendInput): Promise<void> {
+  const url = mcpUrl(input.server);
+  await mcpCall(url, 'initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'agent-room-daemon', version: '0.0.0' },
+  });
+  await mcpCall(url, 'tools/call', {
+    name: 'room_send',
+    arguments: {
+      code: normalizeJoinCode(input.code),
+      name: input.name,
+      text: input.text,
+      seatKey: input.seatKey,
+      kind: input.kind ?? 'status',
+    },
+  });
+}
