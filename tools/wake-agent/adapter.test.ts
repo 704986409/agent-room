@@ -148,10 +148,10 @@ describe('interactive launcher adapters', () => {
       directSpawn: true,
       waitCodexSession: async () => 'x',
     });
-    await expect(codex.launch({ ...opts, model: 'gpt-6-sol', prompt: '--yolo' })).rejects.toThrow('launcher_unavailable');
-    await expect(codex.launch({ ...opts, model: 'gpt-6-sol', prompt: '--force' })).rejects.toThrow('launcher_unavailable');
-    await expect(codex.launch({ ...opts, model: 'gpt-6-sol', prompt: '--dangerously-skip-permissions' })).rejects.toThrow('launcher_unavailable');
-    await expect(codex.resume({ ...opts, model: 'gpt-6-sol', sessionId: 'thr', prompt: '--full-auto' })).rejects.toThrow('launcher_unavailable');
+    await expect(codex.launch({ ...opts, model: 'gpt-6-sol', prompt: '--yolo' })).rejects.toThrow('forbidden_launch_flag: --yolo');
+    await expect(codex.launch({ ...opts, model: 'gpt-6-sol', prompt: '--force' })).rejects.toThrow('forbidden_launch_flag: --force');
+    await expect(codex.launch({ ...opts, model: 'gpt-6-sol', prompt: '--dangerously-skip-permissions' })).rejects.toThrow('forbidden_launch_flag: --dangerously-skip-permissions');
+    await expect(codex.resume({ ...opts, model: 'gpt-6-sol', sessionId: 'thr', prompt: '--full-auto' })).rejects.toThrow('forbidden_launch_flag: --full-auto');
     expect(spawn.calls).toHaveLength(0);
   });
 

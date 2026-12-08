@@ -338,7 +338,7 @@ describe('desktop clipboard route', () => {
 });
 
 describe('debug pty-spawn hatch', () => {
-  it('404s when AGENT_ROOM_DEBUG_PTY is unset and spawns when set to 1', async () => {
+  it('stays disabled unless debug routes were enabled at startup', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'wake-debug-pty-'));
     const secrets = new SecretRegistry();
     const log = new DaemonLog(secrets);
@@ -358,6 +358,8 @@ describe('debug pty-spawn hatch', () => {
       lock: new MemoryRunLock(),
       inspect: () => ({ alive: false, cmdline: '' }),
     });
+    const prev = process.env.AGENT_ROOM_DEBUG_PTY;
+    process.env.AGENT_ROOM_DEBUG_PTY = '1';
     const control = await startControlServer({
       daemon,
       credentials: new MemoryCredentialStore(),
@@ -370,22 +372,39 @@ describe('debug pty-spawn hatch', () => {
       getToken: async () => '',
       setToken: () => {},
     });
-    const prev = process.env.AGENT_ROOM_DEBUG_PTY;
     try {
-      delete process.env.AGENT_ROOM_DEBUG_PTY;
       const gated = await fetch(`http://127.0.0.1:${control.port}/api/debug/pty-spawn`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-agent-room-control': control.token },
         body: JSON.stringify({ seatId: 'qa-popout' }),
       });
       expect(gated.status).toBe(404);
+      expect(await gated.json()).toEqual({ error: 'route_disabled' });
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_ROOM_DEBUG_PTY;
+      else process.env.AGENT_ROOM_DEBUG_PTY = prev;
+      await control.close();
+    }
 
-      if (!ptyAvailable()) return;
+    if (!ptyAvailable()) return;
 
-      process.env.AGENT_ROOM_DEBUG_PTY = '1';
-      const spawned = await fetch(`http://127.0.0.1:${control.port}/api/debug/pty-spawn`, {
+    const enabled = await startControlServer({
+      daemon,
+      credentials: new MemoryCredentialStore(),
+      statePath: join(directory, 'daemon.json'),
+      stateDir: directory,
+      server: 'http://127.0.0.1:9',
+      adapters,
+      secrets,
+      log,
+      enableDebugRoutes: true,
+      getToken: async () => '',
+      setToken: () => {},
+    });
+    try {
+      const spawned = await fetch(`http://127.0.0.1:${enabled.port}/api/debug/pty-spawn`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-agent-room-control': control.token },
+        headers: { 'content-type': 'application/json', 'x-agent-room-control': enabled.token },
         body: JSON.stringify({ seatId: 'qa-popout' }),
       });
       expect(spawned.status).toBe(200);
@@ -394,13 +413,11 @@ describe('debug pty-spawn hatch', () => {
       expect(body.seatId).toBe('qa-popout');
       expect(body.pid).toBeGreaterThan(0);
 
-      const listed = await fetch(`http://127.0.0.1:${control.port}/api/terminals`, { headers: { 'x-agent-room-control': control.token } });
+      const listed = await fetch(`http://127.0.0.1:${enabled.port}/api/terminals`, { headers: { 'x-agent-room-control': enabled.token } });
       const listedBody = await listed.json() as { terminals: { seatId: string }[] };
       expect(listedBody.terminals.some(t => t.seatId === 'qa-popout')).toBe(true);
     } finally {
-      if (prev === undefined) delete process.env.AGENT_ROOM_DEBUG_PTY;
-      else process.env.AGENT_ROOM_DEBUG_PTY = prev;
-      await control.close();
+      await enabled.close();
     }
   }, 20_000);
 });

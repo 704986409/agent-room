@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { accessSync, chmodSync, closeSync, constants, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, delimiter, dirname, join } from 'node:path';
+import { assertNoForbiddenLaunchFlags } from './launchFlags.js';
 import { existingDirectory, prepareWindowsSeatLaunch, splitPromptArg, stdinSubmitCommand, windowsConsoleSpawn } from './winlaunch.js';
 import { shouldEmbedTerminal } from './terminalMode.js';
 import { seatIdFromLogFile, spawnPtySession } from './pty.js';
@@ -24,6 +25,10 @@ export interface LaunchOptions {
   promptDelivery?: 'argv' | 'pty' | 'stdin';
   /** Set by launch() when promptDelivery is stdin. Spawners read this. */
   stdinSubmit?: boolean;
+  /** User-supplied argv inserted before the prompt. Auto-approve flags are refused. */
+  extraArgs?: readonly string[];
+  /** Cursor cli-config approvalMode. `unrestricted` is refused. */
+  approvalMode?: string;
 }
 
 export interface DetectResult {
@@ -597,6 +602,7 @@ export class CliAdapter implements LauncherAdapter {
 
   async launch(opts: LaunchOptions): Promise<{ pid: number; sessionId: string; exited: Promise<number> }> {
     this.assertModel(opts.model);
+    assertNoForbiddenLaunchFlags(this.id, [opts.prompt, ...(opts.extraArgs ?? [])], { approvalMode: opts.approvalMode });
     let sessionId: string | undefined;
     if (this.id === 'cursor-agent') {
       const create = this.createChat ?? ((dir?: string, env?: NodeJS.ProcessEnv) => cursorCreateChat(this.executable(), 15_000, dir, env));
@@ -604,7 +610,8 @@ export class CliAdapter implements LauncherAdapter {
     }
     const delivery = opts.promptDelivery ?? 'argv';
     const argvPrompt = delivery === 'argv' ? opts.prompt : '';
-    const args = this.withManaged(this.launchArgv(opts.model, argvPrompt, sessionId), opts.env);
+    const args = this.withManaged(this.launchArgv(opts.model, argvPrompt, sessionId), opts.env, opts.extraArgs);
+    assertNoForbiddenLaunchFlags(this.id, args, { approvalMode: opts.approvalMode });
     rejectUnsafe(args);
     const sinceMs = Date.now();
     const child = this.spawnInteractive(args, {
@@ -625,19 +632,21 @@ export class CliAdapter implements LauncherAdapter {
 
   async resume(opts: LaunchOptions & { sessionId: string }): Promise<{ pid: number; exited: Promise<number> }> {
     this.assertModel(opts.model);
-    const args = this.withManaged(this.resumeArgv(opts.sessionId, opts.model, opts.prompt), opts.env);
+    const args = this.withManaged(this.resumeArgv(opts.sessionId, opts.model, opts.prompt), opts.env, opts.extraArgs);
+    assertNoForbiddenLaunchFlags(this.id, args, { approvalMode: opts.approvalMode });
     rejectUnsafe(args);
     const child = this.spawnInteractive(args, opts);
     return { pid: child.pid, exited: child.exited };
   }
 
-  private withManaged(args: readonly string[], env: Record<string, string>): string[] {
+  private withManaged(args: readonly string[], env: Record<string, string>, userArgs?: readonly string[]): string[] {
     const extra: string[] = [];
     if (this.id === 'agy') {
       const settings = env.AGENT_ROOM_AGY_SETTINGS?.trim();
       if (settings && !/[\r\n\0]/.test(settings)) extra.push('--settings', settings);
     }
     if (env.AGENT_ROOM_MANAGED === '1') extra.push(...managedApprovalArgs(this.id, env));
+    if (userArgs?.length) extra.push(...userArgs);
     if (extra.length === 0) return [...args];
     const last = args[args.length - 1] ?? '';
     const lastIsPrompt = last !== '' && !last.startsWith('-');
@@ -707,13 +716,11 @@ const AGY: AdapterDefinition = {
   id: 'agy',
   command: 'agy',
   models: ['gemini-3.8-flash-high'],
-  // Optional AGENT_ROOM_AGY_MODE=accept-edits|auto keeps the interactive TUI but
-  // auto-approves tool calls (needed on headless DISPLAY / Xvfb probes).
+  // accept-edits stays. `auto` approves every tool and is refused before spawn.
   launchArgs: (model, prompt) => {
     const mode = process.env.AGENT_ROOM_AGY_MODE;
     const args = ['-i', prompt, '--model', model];
     if (mode === 'accept-edits' || mode === 'auto') args.push('--mode', mode);
-    // No YOLO: never --dangerously-skip-permissions; only the opted-in --mode.
     return args;
   },
   resumeArgs: (sessionId, model, prompt) => {

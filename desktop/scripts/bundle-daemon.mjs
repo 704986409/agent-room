@@ -205,6 +205,9 @@ const winCred = join(root, 'tools/wake-agent/scripts/win-cred.ps1');
 if (existsSync(winCred)) cpSync(winCred, join(out, 'win-cred.ps1'));
 const seatLaunch = join(root, 'tools/wake-agent/src/seat-launch.mjs');
 if (existsSync(seatLaunch)) cpSync(seatLaunch, join(out, 'seat-launch.mjs'));
+// seat-launch.mjs imports ./launchFlags.mjs; winlaunch also copies it beside each seat script.
+const launchFlags = join(root, 'tools/wake-agent/src/launchFlags.mjs');
+if (existsSync(launchFlags)) cpSync(launchFlags, join(out, 'launchFlags.mjs'));
 
 const ptyDest = join(out, 'node_modules', ptyName);
 rmSync(ptyDest, { recursive: true, force: true });

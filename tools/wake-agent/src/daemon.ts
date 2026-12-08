@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdir, open, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { preservedAgyBaseUrl } from './agyTrust.js';
 import { assertAllowedModel, type LauncherAdapter } from './adapter.js';
@@ -7,6 +7,7 @@ import type { CommandRunner, CredentialStore } from './credstore.js';
 import { applySeatConfig, agentApiKeyName, defaultAuthMode, vitestSeatConfigRoot } from './seatConfig.js';
 import type { ScreenSnapshot } from './cliScreenState.js';
 import { nextWait } from './interval.js';
+import { assertNoForbiddenLaunchFlags } from './launchFlags.js';
 import { joinRoomOverMcp, leaveRoomOverMcp, sendRoomOverMcp, type RoomJoin, type RoomLeave, type RoomSend } from './mcpJoin.js';
 import { firstRunPrompt, reuseWakePrompt, wakePrompt } from './prompt.js';
 import type { SecretRegistry } from './redact.js';
@@ -15,6 +16,18 @@ import { SeatKeyring } from './seatKeys.js';
 import { reconcileAfterRestart, type DaemonState, type ProcessInspection, type SeatRecord } from './state.js';
 
 export { isDaemonShimEntry };
+
+/** Cursor seat cli-config `approvalMode`, when the file is readable. Missing field is unset. */
+export async function readCursorApprovalMode(env: Record<string, string>): Promise<string | undefined> {
+  const dir = env.CURSOR_CONFIG_DIR?.trim();
+  if (!dir) return undefined;
+  try {
+    const parsed = JSON.parse(await readFile(join(dir, 'cli-config.json'), 'utf8')) as { approvalMode?: unknown };
+    return typeof parsed.approvalMode === 'string' ? parsed.approvalMode : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Seat logs live next to daemon.log. When the state dir is already `<install>/logs`
@@ -113,6 +126,8 @@ export interface StartAgentInput {
   adapterId: string;
   model: string;
   cwd: string;
+  /** Appended to the adapter argv. Auto-approve flags are refused before launch. */
+  extraArgs?: readonly string[];
 }
 
 export interface WakeDaemonOptions {
@@ -789,6 +804,8 @@ export class WakeDaemon {
   async startAgent(input: StartAgentInput): Promise<SeatRecord> {
     const adapter = this.adapter(input.adapterId);
     assertAllowedModel(adapter.models, input.model);
+    // Fail before join/register/rekey so a refused argv never creates a room seat.
+    assertNoForbiddenLaunchFlags(input.adapterId, input.extraArgs ?? []);
     this.logLine(`[host] start roomCode=${input.code} adapter=${input.adapterId}`);
     const join = this.options.joinRoom ?? joinRoomOverMcp;
     const leave = this.options.leaveRoom ?? leaveRoomOverMcp;
@@ -881,14 +898,18 @@ export class WakeDaemon {
         server: input.server,
         seatKey: derived,
       });
+      const env = await this.childEnv(registered.seatId, input.code, seatName, input.server, derived, joined.cursor, {
+        rulesPath, roomsDir: roomsDir ?? undefined, seatDir, adapterId: input.adapterId, extra: isolation,
+      });
+      const approvalMode = await this.guardLaunch(input.adapterId, env, input.extraArgs);
       const launched = await adapter.launch({
         cwd: launchCwd,
         prompt,
         promptDelivery: input.adapterId === 'cursor-agent' ? delivery : 'argv',
         model: input.model,
-        env: await this.childEnv(registered.seatId, input.code, seatName, input.server, derived, joined.cursor, {
-          rulesPath, roomsDir: roomsDir ?? undefined, seatDir, adapterId: input.adapterId, extra: isolation,
-        }),
+        env,
+        extraArgs: input.extraArgs,
+        approvalMode,
         logFile: this.logFile(registered.seatId),
       });
       this.logLine(`[host] launched roomCode=${input.code} seatId=${registered.seatId} adapter=${input.adapterId} pid=${launched.pid} cwd=${launchCwd}`);
@@ -1131,6 +1152,17 @@ export class WakeDaemon {
       }
     }
     return applied.env;
+  }
+
+  /** Throws ForbiddenLaunchFlagError before the adapter process is started. */
+  private async guardLaunch(
+    adapterId: string,
+    env: Record<string, string>,
+    extraArgs?: readonly string[],
+  ): Promise<string | undefined> {
+    const approvalMode = adapterId === 'cursor-agent' ? await readCursorApprovalMode(env) : undefined;
+    assertNoForbiddenLaunchFlags(adapterId, extraArgs ?? [], { approvalMode });
+    return approvalMode;
   }
 
   private adapter(id: string): LauncherAdapter {
@@ -1708,14 +1740,17 @@ export class WakeDaemon {
         server: this.options.server ?? '',
         seatKey,
       });
+      const env = await this.childEnv(seat.seatId, seat.code, seat.name, this.options.server ?? '', seatKey, claimed.readFrom, {
+        rulesPath: seat.rulesPath, roomsDir: this.roomsDir(), seatDir: seat.seatDir, adapterId: seat.adapterId, extra: isolation,
+      });
+      const approvalMode = await this.guardLaunch(seat.adapterId, env);
       const child = await this.adapter(seat.adapterId).resume({
         sessionId: seat.sessionId,
         cwd: seat.cwd,
         prompt,
         model: seat.model,
-        env: await this.childEnv(seat.seatId, seat.code, seat.name, this.options.server ?? '', seatKey, claimed.readFrom, {
-          rulesPath: seat.rulesPath, roomsDir: this.roomsDir(), seatDir: seat.seatDir, adapterId: seat.adapterId, extra: isolation,
-        }),
+        env,
+        approvalMode,
         logFile: this.logFile(seat.seatId),
       });
       seat.pid = child.pid;

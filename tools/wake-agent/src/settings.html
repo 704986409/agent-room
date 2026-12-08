@@ -116,6 +116,7 @@
     </section>
     <section>
       <h2>本机 Agent</h2>
+      <p id="install-disabled-agents" class="err">安装功能已默认关闭，设置 AGENT_ROOM_ENABLE_INSTALL_ROUTES=1 后重启守护进程</p>
       <div id="agents" class="muted">尚未检测</div>
     </section>
     <section>
@@ -146,6 +147,7 @@
     </section>
     <section>
       <h2>MCP 一键配置</h2>
+      <p id="install-disabled-mcp" class="err">安装功能已默认关闭，设置 AGENT_ROOM_ENABLE_INSTALL_ROUTES=1 后重启守护进程</p>
       <p class="muted">使用安装包内的 MCP 运行时。</p>
       <div id="mcp" class="muted">尚未检测</div>
     </section>
@@ -230,6 +232,8 @@
     let adapterModels = {};
     let adapterInstallBusy = false;
     let mcpInstallBusy = false;
+    let installRoutesEnabled = false;
+    const INSTALL_DISABLED_MSG = '安装功能已默认关闭，设置 AGENT_ROOM_ENABLE_INSTALL_ROUTES=1 后重启守护进程';
     let startAgentBusy = false;
     let logPollTimer = null;
 
@@ -240,7 +244,11 @@
         body: options && options.body ? JSON.stringify(options.body) : undefined,
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.hint || payload.error || response.statusText);
+      if (!response.ok) {
+        const disabled = payload.error === 'route_disabled'
+          && (path === '/api/adapters/install' || path === '/api/mcp/install');
+        throw new Error(disabled ? INSTALL_DISABLED_MSG : (payload.hint || payload.error || response.statusText));
+      }
       return payload;
     }
 
@@ -296,6 +304,9 @@
     async function refresh() {
       showError(null);
       const status = await api('/api/status');
+      installRoutesEnabled = status.installRoutesEnabled === true;
+      document.getElementById('install-disabled-agents').hidden = installRoutesEnabled;
+      document.getElementById('install-disabled-mcp').hidden = installRoutesEnabled;
       const pair = document.getElementById('pair-status');
       if (status.paired) {
         const user = status.user && (status.user.username || status.user.userId) || '未知用户';
@@ -469,6 +480,10 @@
       if (!button || button.disabled || adapterInstallBusy) return;
       const id = button.getAttribute('data-adapter-install');
       if (!id) return;
+      if (!installRoutesEnabled) {
+        showError(new Error(INSTALL_DISABLED_MSG));
+        return;
+      }
       adapterInstallBusy = true;
       button.disabled = true;
       button.textContent = '安装中…';
@@ -498,6 +513,10 @@
       if (!button || button.disabled || mcpInstallBusy) return;
       const target = button.getAttribute('data-target');
       if (!target) return;
+      if (!installRoutesEnabled) {
+        showError(new Error(INSTALL_DISABLED_MSG));
+        return;
+      }
       mcpInstallBusy = true;
       button.disabled = true;
       button.textContent = '配置中…';

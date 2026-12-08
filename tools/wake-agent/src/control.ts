@@ -14,6 +14,7 @@ import { installMcp, mcpStatus, pairedServerUrl } from './mcpconfig.js';
 import { mcpHttpUrl, mergeShimBatch, rewriteMcpPostBodyForSeatKey, seatKeyFromAuthHeader } from './mcpSeatShim.js';
 import { deviceCredentialKey, pairComplete, pairWithLogin, restoreDeviceFromCredential, serverOrigin, unpair, whoami, type PairingDeps } from './pairing.js';
 import type { SecretRegistry } from './redact.js';
+import { ForbiddenLaunchFlagError } from './launchFlags.js';
 import { agentApiKeyName, defaultAuthMode, type SeatAuthMode } from './seatConfig.js';
 import { writeState, type DaemonState } from './state.js';
 import { readOsClipboardText } from './clipboard.js';
@@ -149,6 +150,16 @@ export interface ControlServerOptions {
   run?: CommandRunner;
   /** Overrides process env for install recipes (tests). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Debug routes (`/api/debug/*`). Default off.
+   * When omitted, read once from AGENT_ROOM_ENABLE_DEBUG_ROUTES=1 at startup.
+   */
+  enableDebugRoutes?: boolean;
+  /**
+   * Install routes (`/api/mcp/install`, `/api/adapters/install`). Default off.
+   * When omitted, read once from AGENT_ROOM_ENABLE_INSTALL_ROUTES=1 at startup.
+   */
+  enableInstallRoutes?: boolean;
   /** Forwarded to installMcp so tests can point at a fake bundle. */
   mcpEntry?: string;
   nodePath?: string;
@@ -346,8 +357,30 @@ async function proxyMcpShimRequest(
   }
 }
 
+function envOn(name: string): boolean {
+  return process.env[name] === '1';
+}
+
+function isDebugRoute(pathname: string): boolean {
+  return pathname === '/api/debug' || pathname.startsWith('/api/debug/');
+}
+
+function isInstallRoute(pathname: string): boolean {
+  return pathname === '/api/mcp/install' || pathname === '/api/adapters/install';
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const args = value.filter((item): item is string => typeof item === 'string');
+  return args.length ? args : undefined;
+}
+
 export async function startControlServer(options: ControlServerOptions): Promise<RunningControl> {
   setSeatStateLogger(line => options.log.write(line));
+  const enableDebugRoutes = options.enableDebugRoutes ?? envOn('AGENT_ROOM_ENABLE_DEBUG_ROUTES');
+  const enableInstallRoutes = options.enableInstallRoutes ?? envOn('AGENT_ROOM_ENABLE_INSTALL_ROUTES');
+  if (enableDebugRoutes) options.log.write('WARNING debug routes enabled');
+  if (enableInstallRoutes) options.log.write('WARNING install routes enabled');
   const token = options.token ?? randomBytes(24).toString('hex');
   function authProbeEnv(): NodeJS.ProcessEnv {
     return { ...process.env, ...(options.env ?? {}) };
@@ -674,6 +707,14 @@ export async function startControlServer(options: ControlServerOptions): Promise
       send(res, 401, { error: 'control_unauthorized' }, undefined, cors);
       return;
     }
+    if (isDebugRoute(url.pathname) && !enableDebugRoutes) {
+      send(res, 404, { error: 'route_disabled' }, undefined, cors);
+      return;
+    }
+    if (isInstallRoute(url.pathname) && !enableInstallRoutes) {
+      send(res, 404, { error: 'route_disabled' }, undefined, cors);
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/status') {
       send(res, 200, await statusPayload(), 'application/json; charset=utf-8', cors);
       return;
@@ -797,15 +838,25 @@ export async function startControlServer(options: ControlServerOptions): Promise
       const code = String(body.code ?? '');
       const inviteCode = String(body.inviteCode ?? '');
       const name = String(body.name ?? '');
-      const seat = await options.daemon.startAgent({
-        server: serverUrl,
-        code,
-        inviteCode,
-        name,
-        adapterId: String(body.adapterId ?? ''),
-        model: String(body.model ?? ''),
-        cwd: String(body.cwd ?? ''),
-      });
+      let seat;
+      try {
+        seat = await options.daemon.startAgent({
+          server: serverUrl,
+          code,
+          inviteCode,
+          name,
+          adapterId: String(body.adapterId ?? ''),
+          model: String(body.model ?? ''),
+          cwd: String(body.cwd ?? ''),
+          extraArgs: stringList(body.extraArgs),
+        });
+      } catch (error) {
+        if (error instanceof ForbiddenLaunchFlagError) {
+          send(res, 400, { error: error.message, hint: error.message }, undefined, cors);
+          return;
+        }
+        throw error;
+      }
       if (code && inviteCode) noteRoom(code, inviteCode, name);
       send(res, 200, { ok: true, seat }, undefined, cors);
       return;
@@ -884,11 +935,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
     }
 
     if (url.pathname === '/api/debug/pty-spawn') {
-      // QA / box-only hatch. Never enable AGENT_ROOM_DEBUG_PTY in product defaults.
-      if (process.env.AGENT_ROOM_DEBUG_PTY !== '1') {
-        send(res, 404, { error: 'not_found' }, undefined, cors);
-        return;
-      }
+      // Reached only when debug routes were enabled at startup.
       if (!ptyAvailable()) {
         send(res, 503, { error: 'pty_unavailable' }, undefined, cors);
         return;
@@ -1100,6 +1147,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
     try {
       const seat = await options.daemon.startAgent({
         server: serverUrl, code, inviteCode, name, adapterId: chosen.id, model, cwd,
+        extraArgs: stringList(body.extraArgs),
       });
       options.log.write(`[host] HostLocal success roomCode=${code} seatId=${seat.seatId} adapter=${chosen.id}`);
       noteRoom(code, inviteCode, name);
@@ -1217,6 +1265,7 @@ export async function startControlServer(options: ControlServerOptions): Promise
       adapters,
       agents: await agentSettingsView(),
       seatStates: listSeatStates(),
+      installRoutesEnabled: enableInstallRoutes,
     };
   }
 

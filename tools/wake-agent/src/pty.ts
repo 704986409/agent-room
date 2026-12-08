@@ -2,6 +2,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, chmodSync } from 'node:
 import { dirname, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { ScreenStateTracker, logSeatState, type ScreenSnapshot } from './cliScreenState.js';
+import { assertNoForbiddenLaunchFlags } from './launchFlags.js';
 
 export interface PtySession {
   seatId: string;
@@ -223,6 +224,7 @@ export function seatIdFromLogFile(logFile: string | undefined): string | undefin
 }
 
 export function spawnPtySession(input: SpawnPtyInput): PtySession {
+  if (input.adapterId) assertNoForbiddenLaunchFlags(input.adapterId, input.args);
   const pty = loadPty();
   if (!pty) throw new Error('pty_unavailable');
 

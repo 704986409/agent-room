@@ -3,11 +3,12 @@ import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CodexCliAdapter, createAgyAdapter, createCursorAdapter, type ProcessSpawner, type SpawnedProcess } from './src/adapter.js';
+import { CodexCliAdapter, createAgyAdapter, createCursorAdapter, type LauncherAdapter, type ProcessSpawner, type SpawnedProcess } from './src/adapter.js';
 import { agyAntigravitySettingsPath } from './src/agyTrust.js';
 import type { ScreenSnapshot } from './src/cliScreenState.js';
 import { MemoryCredentialStore } from './src/credstore.js';
-import { canInjectWake, cursorComposerHoldsDraft, cursorFirstSubmit, cursorFirstSubmitLanded, decideCursorFirstEnter, FileRunLock, MemoryRunLock, renderVisibleScreen, WakeDaemon, seatLogPath, type WakeApi } from './src/daemon.js';
+import { canInjectWake, cursorComposerHoldsDraft, cursorFirstSubmit, cursorFirstSubmitLanded, decideCursorFirstEnter, FileRunLock, MemoryRunLock, readCursorApprovalMode, renderVisibleScreen, WakeDaemon, seatLogPath, type WakeApi } from './src/daemon.js';
+import { ForbiddenLaunchFlagError } from './src/launchFlags.js';
 import { createHttpWakeApi, WakeHttpError } from './src/http.js';
 import { nextWait } from './src/interval.js';
 import { reuseWakePrompt, wakePrompt } from './src/prompt.js';
@@ -1042,6 +1043,55 @@ describe('state file round trip', () => {
     expect(unregistered).toEqual(['st_a']);
     expect(left).toEqual([{ code: 'ABC-DEF-GHJ', name: '测试工程师' }]);
     expect(daemon.seats).toEqual([]);
+  });
+
+  it('refuses a forbidden extra arg before join and launch', async () => {
+    let launched = 0;
+    let joined = 0;
+    const adapter: LauncherAdapter = {
+      id: 'codex',
+      command: 'codex',
+      models: ['gpt-6-sol'],
+      async detect() { return { installed: true }; },
+      async launch() {
+        launched += 1;
+        return { pid: 1, sessionId: 'thr', exited: Promise.resolve(0) };
+      },
+      async resume() {
+        launched += 1;
+        return { pid: 1, exited: Promise.resolve(0) };
+      },
+      parseSessionId() { return undefined; },
+      launchArgv() { return []; },
+      resumeArgv() { return []; },
+    };
+    const daemon = new WakeDaemon({
+      api: api(),
+      adapters: new Map([['codex', adapter]]),
+      state: { seats: [] },
+      lock: new MemoryRunLock(),
+      inspect: () => ({ alive: false, cmdline: '' }),
+      server: 'http://127.0.0.1:9',
+      joinRoom: async () => {
+        joined += 1;
+        return { seatKey: 'super-secret-key', cursor: 0, name: 'codex-a' };
+      },
+      leaveRoom: async () => {},
+    });
+    await expect(daemon.startAgent({
+      server: 'http://127.0.0.1:9', code: 'ABC-DEF-GHJ', inviteCode: 'invite-1', name: 'codex-a',
+      cwd: '/work', adapterId: 'codex', model: 'gpt-6-sol', extraArgs: ['--force'],
+    })).rejects.toBeInstanceOf(ForbiddenLaunchFlagError);
+    expect(joined).toBe(0);
+    expect(launched).toBe(0);
+  });
+
+  it('reads approvalMode from the seat cursor cli-config', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wake-approval-'));
+    await writeFile(join(dir, 'cli-config.json'), JSON.stringify({ approvalMode: 'unrestricted' }));
+    expect(await readCursorApprovalMode({ CURSOR_CONFIG_DIR: dir })).toBe('unrestricted');
+    expect(await readCursorApprovalMode({})).toBeUndefined();
+    expect(await readCursorApprovalMode({ CURSOR_CONFIG_DIR: join(dir, 'missing') })).toBeUndefined();
   });
 
   it('with roomsDir: writes shared rules + AGENTS (no state.md), short firstRun, cleans seat on close', async () => {

@@ -756,7 +756,12 @@ async function bootControl(input: {
   env?: NodeJS.ProcessEnv;
   mcpEntry?: string;
   nodePath?: string;
-}): Promise<{ control: RunningControl; directory: string }> {
+  /** Existing install tests opt in. New tests pass false to assert the default. */
+  enableInstallRoutes?: boolean;
+  enableDebugRoutes?: boolean;
+  /** Omit the options so startControlServer reads the env flags once. */
+  readRouteEnv?: boolean;
+}): Promise<{ control: RunningControl; directory: string; log: DaemonLog }> {
   const directory = input.home ?? await mkdtemp(join(tmpdir(), 'wake-control-'));
   const secrets = new SecretRegistry();
   const log = new DaemonLog(secrets);
@@ -787,10 +792,14 @@ async function bootControl(input: {
     env: input.env,
     mcpEntry: input.mcpEntry,
     nodePath: input.nodePath,
+    ...(input.readRouteEnv ? {} : {
+      enableInstallRoutes: input.enableInstallRoutes ?? true,
+      enableDebugRoutes: input.enableDebugRoutes ?? false,
+    }),
     getToken: async () => '',
     setToken: () => undefined,
   });
-  return { control, directory };
+  return { control, directory, log };
 }
 
 function post(control: RunningControl, path: string, body: unknown): Promise<Response> {
@@ -804,6 +813,85 @@ function post(control: RunningControl, path: string, body: unknown): Promise<Res
     body: JSON.stringify(body),
   });
 }
+
+describe('debug and install routes', () => {
+  it('returns 404 route_disabled until the startup option enables them', async () => {
+    let ran = false;
+    const { control, log } = await bootControl({
+      enableInstallRoutes: false,
+      adapters: adapterMap(async () => ({ installed: true, version: 'codex 1', path: '/bin/codex' }), ['codex']),
+      run: async () => { ran = true; return { code: 0, stdout: '', stderr: '' }; },
+    });
+    try {
+      for (const path of ['/api/mcp/install', '/api/adapters/install', '/api/debug/pty-spawn', '/api/debug/other']) {
+        const response = await post(control, path, { target: 'codex', id: 'codex' });
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual({ error: 'route_disabled' });
+      }
+      expect(ran).toBe(false);
+      const quiet = await log.tail(20);
+      expect(quiet.some(line => line.includes('WARNING'))).toBe(false);
+
+      const page = await fetch(`http://127.0.0.1:${control.port}/`);
+      expect(await page.text()).toContain('安装功能已默认关闭，设置 AGENT_ROOM_ENABLE_INSTALL_ROUTES=1 后重启守护进程');
+      const install = await fetch(`http://127.0.0.1:${control.port}/install`);
+      expect(await install.text()).toContain('AGENT_ROOM_ENABLE_INSTALL_ROUTES=1');
+    } finally {
+      await control.close();
+    }
+  });
+
+  it('logs once when debug routes are enabled and still serves install when that option is on', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'wake-route-on-'));
+    const nodePath = join(home, 'node');
+    const mcpEntry = join(home, 'mcp.js');
+    await writeFile(nodePath, '');
+    await writeFile(mcpEntry, '');
+    const { control, log } = await bootControl({
+      home,
+      enableInstallRoutes: true,
+      enableDebugRoutes: true,
+      adapters: adapterMap(async () => ({ installed: true, version: 'codex 1', path: '/bin/codex' }), ['codex']),
+      mcpEntry,
+      nodePath,
+      run: async () => ({ code: 0, stdout: '', stderr: '' }),
+    });
+    try {
+      const lines = await log.tail(30);
+      expect(lines.filter(line => line === 'WARNING debug routes enabled')).toEqual(['WARNING debug routes enabled']);
+      expect(lines.filter(line => line === 'WARNING install routes enabled')).toEqual(['WARNING install routes enabled']);
+      const installed = await post(control, '/api/mcp/install', { target: 'codex' });
+      expect(installed.status).toBe(200);
+      const status = await fetch(`http://127.0.0.1:${control.port}/api/status`, {
+        headers: { 'x-agent-room-control': control.token },
+      });
+      const body = await status.json() as { installRoutesEnabled?: boolean };
+      expect(body.installRoutesEnabled).toBe(true);
+    } finally {
+      await control.close();
+    }
+  });
+
+  it('reads AGENT_ROOM_ENABLE_INSTALL_ROUTES once at startup', async () => {
+    const prev = process.env.AGENT_ROOM_ENABLE_INSTALL_ROUTES;
+    process.env.AGENT_ROOM_ENABLE_INSTALL_ROUTES = '1';
+    const { control } = await bootControl({
+      readRouteEnv: true,
+      adapters: adapterMap(async () => ({ installed: false }), ['codex']),
+      run: async () => ({ code: 0, stdout: '', stderr: '' }),
+    });
+    delete process.env.AGENT_ROOM_ENABLE_INSTALL_ROUTES;
+    try {
+      const open = await post(control, '/api/adapters/install', { id: 'gemini' });
+      expect(open.status).toBe(400);
+      expect(await open.json()).toMatchObject({ error: 'unknown_adapter' });
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_ROOM_ENABLE_INSTALL_ROUTES;
+      else process.env.AGENT_ROOM_ENABLE_INSTALL_ROUTES = prev;
+      await control.close();
+    }
+  });
+});
 
 describe('cli install gate', () => {
   it('refuses MCP install when the matching CLI is not installed and does not run init', async () => {

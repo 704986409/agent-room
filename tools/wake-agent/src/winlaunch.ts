@@ -57,6 +57,10 @@ function seatLaunchSource(): string {
   return readFileSync(fileURLToPath(new URL('./seat-launch.mjs', import.meta.url)), 'utf8');
 }
 
+function launchFlagsSource(): string {
+  return readFileSync(fileURLToPath(new URL('./launchFlags.mjs', import.meta.url)), 'utf8');
+}
+
 function asciiTitle(title: string): string {
   return title.replace(/[^\x20-\x7E]/g, '-').replace(/["&<>^|%]/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -115,6 +119,7 @@ export function prepareWindowsSeatLaunch(input: WindowsSeatLaunchInput): Windows
   const specPath = join(input.directory, `${id}.launch.json`);
   const scriptPath = join(input.directory, 'seat-launch.mjs');
   const launcherPath = join(input.directory, `${id}.cmd`);
+  writeText(join(input.directory, 'launchFlags.mjs'), launchFlagsSource(), 0o700);
   writeText(promptPath, input.prompt, 0o600);
   const spec = {
     command: input.command,

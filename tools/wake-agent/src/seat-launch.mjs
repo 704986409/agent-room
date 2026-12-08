@@ -9,6 +9,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertNoForbiddenLaunchFlags } from './launchFlags.mjs';
 
 /** Expand %VAR% using env (case-insensitive on Windows). Leaves %~dp0-style for expandDp0. */
 export function expandEnvVars(value, env = process.env) {
@@ -183,6 +184,15 @@ export function main(argv = process.argv, env = process.env) {
 
   const plan = cliLaunchPlan(spec, prompt);
   const cliArgs = plan.args;
+  const adapterId = spec.env && typeof spec.env.AGENT_ROOM_ADAPTER === 'string'
+    ? spec.env.AGENT_ROOM_ADAPTER
+    : (typeof spec.adapterId === 'string' ? spec.adapterId : '');
+  try {
+    assertNoForbiddenLaunchFlags(adapterId, cliArgs);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : 'forbidden_launch_flag'}\n`);
+    process.exit(1);
+  }
   let resolved;
   try {
     resolved = resolveCli(String(spec.command ?? ''), env);
